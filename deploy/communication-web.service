@@ -1,0 +1,63 @@
+# /etc/systemd/system/communication-web.service
+#
+# Runs the Next.js standalone build for the "communication" app.
+# Artifact layout: /srv/communication/current -> releases/<sha>, containing
+# server.js + .next/ + node_modules/ + public/ (see .github/workflows/deploy.yml).
+#
+# Port 3001 -- 3000 is taken by skalable-web.service.
+
+[Unit]
+Description=Communication (Next.js standalone)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+
+# The standalone ROOT (directory containing server.js). This is a symlink;
+# systemd resolves it at start, so a release swap + restart picks up the new one.
+WorkingDirectory=/srv/communication/current
+
+Environment=NODE_ENV=production
+Environment=PORT=3001
+Environment=HOSTNAME=127.0.0.1
+
+# Secrets (DATABASE_URL, LINKEDIN_*, APP_BASE_URL). Not in git; created by
+# deploy/provision.sh and edited by hand. See DEPLOYMENT.md section 4.
+EnvironmentFile=/srv/communication/shared/env
+
+ExecStart=/usr/bin/node server.js
+
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+
+# --- hardening (mirrors skalable-web.service) ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native
+
+# ProtectSystem=strict makes the filesystem read-only. This app needs to write:
+#   - /srv/communication/shared/data      SQLite database
+#   - /srv/communication/shared/uploads   user media (symlinked as public/uploads)
+#   - /srv/communication/releases         .next/cache is created on first run
+# The leading '-' on the cache path matters: it does not exist in a fresh
+# artifact, and without the '-' systemd refuses to start the unit at all with a
+# misleading "Failed to set up mount namespacing" error.
+ReadWritePaths=/srv/communication/shared
+ReadWritePaths=-/srv/communication/releases
+
+[Install]
+WantedBy=multi-user.target

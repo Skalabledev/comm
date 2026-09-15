@@ -1,0 +1,202 @@
+/* Skalable design tokens. Source of truth: skalable-web-centdeux/src/app/globals.css,
+   verified against the CSS served live at skalable.fr. See
+   .claude/skills/skalable-design-system/SKILL.md before changing anything here.
+
+   This app has no shadcn/base-ui, so the two upstream imports for those
+   (`shadcn/tailwind.css`, `tw-animate-css`) are dropped. Every token, the base
+   layer and the utilities below are unchanged. */
+@import "tailwindcss";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans:
+    "Instrument Sans", "Instrument Sans Fallback", ui-sans-serif, system-ui,
+    sans-serif;
+  --font-mono: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace;
+  --font-heading:
+    "Bricolage Grotesque", "Bricolage Grotesque Fallback", ui-sans-serif,
+    system-ui, sans-serif;
+  --color-chart-5: var(--chart-5);
+  --color-chart-4: var(--chart-4);
+  --color-chart-3: var(--chart-3);
+  --color-chart-2: var(--chart-2);
+  --color-chart-1: var(--chart-1);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --color-success: var(--success);
+  --color-brand: var(--brand);
+  --color-surface: var(--bg-2);
+  --color-subtle: var(--tx-3);
+  --color-accent-tx: var(--accent-tx);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --background: #f8f6f2;
+  --foreground: #1c1a17;
+  --card: #fefcfa;
+  --card-foreground: #1c1a17;
+  --popover: #fefcfa;
+  --popover-foreground: #1c1a17;
+  --primary: #6d28d9;
+  --primary-foreground: #ffffff;
+  --secondary: #e5e2df;
+  --secondary-foreground: #1c1a17;
+  --muted: #efece8;
+  --muted-foreground: #5c5650;
+  --accent: #efece8;
+  --accent-foreground: #1c1a17;
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: rgb(28 26 23 / 10%);
+  --input: rgb(28 26 23 / 16%);
+  --ring: #8b5cf6;
+  --chart-1: #8b5cf6;
+  --chart-2: #3b82f6;
+  --chart-3: #34d399;
+  --chart-4: #6d28d9;
+  --chart-5: #1c1a17;
+  --radius: 0;
+  --success: #059669;
+  --brand: #2563eb;
+  --bg-2: #fefcfa;
+  --tx-3: #928c86;
+  --accent-tx: #6d28d9;
+  --fill-1: rgb(28 26 23 / 2.2%);
+  --fill-2: rgb(28 26 23 / 4%);
+  --fill-3: rgb(28 26 23 / 7%);
+  --ease: cubic-bezier(0.22, 0.7, 0.25, 1);
+}
+
+.dark {
+  --background: #0b1120;
+  --foreground: #f4f7fb;
+  --card: #131d31;
+  --card-foreground: #f4f7fb;
+  --popover: #131d31;
+  --popover-foreground: #f4f7fb;
+  --primary: #8b5cf6;
+  --primary-foreground: #ffffff;
+  --secondary: #1b2740;
+  --secondary-foreground: #f4f7fb;
+  --muted: #141e33;
+  --muted-foreground: #97a4bc;
+  --accent: #1b2740;
+  --accent-foreground: #f4f7fb;
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: rgb(148 163 184 / 12%);
+  --input: rgb(148 163 184 / 20%);
+  --ring: #a78bfa;
+  --chart-1: #8b5cf6;
+  --chart-2: #3b82f6;
+  --chart-3: #34d399;
+  --chart-4: #a78bfa;
+  --chart-5: #f4f7fb;
+  --success: #34d399;
+  --brand: #3b82f6;
+  --bg-2: #141e33;
+  --tx-3: #5f6e89;
+  --accent-tx: #a78bfa;
+  --fill-1: rgb(255 255 255 / 2%);
+  --fill-2: rgb(255 255 255 / 2.8%);
+  --fill-3: rgb(255 255 255 / 5%);
+  --ease: cubic-bezier(0.22, 0.7, 0.25, 1);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html {
+    @apply scroll-smooth font-sans;
+  }
+
+  body {
+    @apply bg-background text-[18px] leading-[1.6] text-foreground antialiased;
+  }
+
+  h1,
+  h2,
+  h3 {
+    @apply font-heading font-bold tracking-tight;
+  }
+
+  ::selection {
+    background: var(--primary);
+    color: var(--primary-foreground);
+  }
+}
+
+@layer utilities {
+  .grid-bg {
+    isolation: isolate;
+  }
+
+  .grid-bg::before {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background-image:
+      linear-gradient(var(--border) 1px, transparent 1px),
+      linear-gradient(90deg, var(--border) 1px, transparent 1px);
+    background-size: 64px 64px;
+    mask-image: radial-gradient(
+      ellipse 80% 60% at 50% 0%,
+      #000 0%,
+      transparent 85%
+    );
+    opacity: 0.75;
+  }
+
+  .reveal {
+    animation: skal-reveal 0.6s cubic-bezier(0.22, 0.7, 0.25, 1) both;
+    animation-timeline: view();
+    animation-range: entry 0% entry 35%;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html {
+      scroll-behavior: auto;
+    }
+
+    .reveal {
+      animation: none;
+    }
+  }
+}
+
+@keyframes skal-reveal {
+  from {
+    opacity: 0;
+    translate: 0 18px;
+  }
+  to {
+    opacity: 1;
+    translate: 0 0;
+  }
+}
