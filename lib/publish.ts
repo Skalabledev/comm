@@ -94,3 +94,33 @@ export async function publishPost(postId: string): Promise<void> {
     data: { status: allPosted ? "POSTED" : anyFailed ? "FAILED" : post.status },
   });
 }
+
+/**
+ * Publishes every SCHEDULED post whose time has come, oldest first, and
+ * returns their ids. Called by the /api/cron/publish-due route (which the
+ * systemd timer hits on the VPS) and by scripts/scheduler.ts locally.
+ *
+ * A post whose targets all fail flips to FAILED and drops out of this query,
+ * so a broken token does not get retried every minute forever; "Publish now"
+ * on the list is the manual retry.
+ */
+export async function publishDuePosts(now = new Date()): Promise<string[]> {
+  const due = await prisma.post.findMany({
+    where: { status: "SCHEDULED", scheduledAt: { lte: now } },
+    orderBy: { scheduledAt: "asc" },
+    select: { id: true },
+  });
+
+  const published: string[] = [];
+  for (const { id } of due) {
+    try {
+      await publishPost(id);
+      published.push(id);
+    } catch (error) {
+      // publishPost records per-target failures itself; this is for the rest
+      // (database down, missing file). Move on to the next post either way.
+      console.error(`[scheduler] ${id} failed:`, error);
+    }
+  }
+  return published;
+}

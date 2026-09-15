@@ -57,6 +57,13 @@ PORTAL_LOGIN_URL=https://saas.skalable.fr/login
 # This deployment's id in the portal catalogue; per-user grants are
 # checked against it.
 PORTAL_TOOL_ID=communication
+
+# Bearer token communication-scheduler.timer presents to
+# POST /api/cron/publish-due once a minute. Any 32+ character random string:
+#   openssl rand -base64 32
+# Empty leaves the endpoint refusing everyone, and scheduled posts wait for
+# "Publish now".
+SCHEDULER_SECRET=CHANGE_ME
 ENVEOF
   echo "    created ${SHARED}/env -- FILL IN THE CHANGE_ME VALUES"
 else
@@ -84,10 +91,15 @@ SUDOEOF
 sudo chmod 440 /etc/sudoers.d/communication-deploy
 sudo visudo -c -f /etc/sudoers.d/communication-deploy
 
-echo "==> systemd unit"
+echo "==> systemd units"
 sudo cp "$(dirname "$0")/communication-web.service" "/etc/systemd/system/${SERVICE}.service"
+sudo cp "$(dirname "$0")/communication-scheduler.service" /etc/systemd/system/
+sudo cp "$(dirname "$0")/communication-scheduler.timer" /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE}"
+# The timer only fires once the web service is up; enabling it before the
+# first release exists is harmless (the unit fails, the next minute retries).
+sudo systemctl enable --now communication-scheduler.timer
 
 echo "==> nginx site"
 # Only install once the certificate exists. nginx-communication.conf references

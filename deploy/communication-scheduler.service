@@ -1,0 +1,41 @@
+# /etc/systemd/system/communication-scheduler.service
+#
+# One pass of the scheduler: asks the running web app to publish every
+# SCHEDULED post whose time has come. Fired by communication-scheduler.timer
+# once a minute; never runs on its own.
+#
+# Nothing is shipped for this beyond the web release: the endpoint lives in the
+# app (app/api/cron/publish-due), so a deploy of communication-web is a deploy
+# of the scheduler too. The bearer token is SCHEDULER_SECRET from the same env
+# file the web app reads; the app refuses the call without it.
+
+[Unit]
+Description=Communication scheduler (publish due posts)
+After=communication-web.service
+Requires=communication-web.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=/srv/communication/shared/env
+# --fail turns a 401/503 into a failed unit, so a wrong or missing secret
+# shows up in `systemctl status` rather than as a silent no-op every minute.
+ExecStart=/usr/bin/curl --silent --show-error --fail --max-time 240 \
+  -X POST -H "Authorization: Bearer ${SCHEDULER_SECRET}" \
+  http://127.0.0.1:3001/api/cron/publish-due
+
+# --- hardening (mirrors communication-web.service; this only makes one
+# loopback request, so it needs nothing writable at all) ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native

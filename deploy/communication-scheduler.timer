@@ -1,0 +1,18 @@
+# /etc/systemd/system/communication-scheduler.timer
+#
+# Runs communication-scheduler.service once a minute. A pass that takes longer
+# than a minute (a slow LinkedIn upload) is not overlapped: systemd does not
+# start a oneshot service that is still running.
+
+[Unit]
+Description=Run the Communication scheduler every minute
+
+[Timer]
+OnCalendar=minutely
+# A missed tick (box was down) is not worth catching up on: the next minute's
+# pass publishes everything that is due anyway.
+Persistent=false
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

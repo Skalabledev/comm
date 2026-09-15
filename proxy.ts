@@ -81,8 +81,10 @@ export function proxy(request: NextRequest) {
 }
 
 export const config = {
-  // Everything except the login page itself, Next's own static output, and the
-  // favicon. The LinkedIn OAuth routes are gated too: only a signed-in operator
-  // may connect an account.
-  matcher: ["/((?!login|_next/static|_next/image|favicon.ico).*)"],
+  // Everything except the login page itself, the scheduler endpoint (which
+  // has no browser behind it and carries its own bearer secret -- see
+  // app/api/cron), Next's own static output, and the favicon. The LinkedIn
+  // OAuth routes are gated too: only a signed-in operator may connect an
+  // account.
+  matcher: ["/((?!login|api/cron|_next/static|_next/image|favicon.ico).*)"],
 };

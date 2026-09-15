@@ -54,8 +54,10 @@ npm run scheduler         # publishes scheduled posts when due; see "Scheduling"
 | `/accounts` | Connected accounts. Connects LinkedIn by OAuth, adds a LinkedIn Page on top of a connected member, and takes other networks' tokens by hand. |
 | `/login` | This app's own username/password form. Unauthenticated. |
 | `/api/auth/linkedin/start` | Sets the OAuth `state` cookie and sends the browser to LinkedIn. `/api/auth/linkedin/callback` finishes it and upserts the account. Both gated: only a signed-in operator connects accounts. |
+| `/api/cron/publish-due` | `POST` with `Authorization: Bearer $SCHEDULER_SECRET`: publishes every scheduled post whose time has come. What the systemd timer calls; see "Scheduling". |
 
-Everything except `/login` and Next's own assets is gated by `proxy.ts`.
+Everything except `/login`, `/api/cron/*` (which has its own bearer gate) and
+Next's own assets is gated by `proxy.ts`.
 
 ## The data model
 
@@ -106,19 +108,28 @@ refresh them: the account list shows the expiry, and reconnecting is the fix.
 
 ## Scheduling
 
-A post with a time is saved as `SCHEDULED` and nothing else happens: the web
-process never publishes on its own. `scripts/scheduler.ts` is what turns the
-time into a publish -- it looks for due posts every minute and pushes each one
-through the same `lib/publish.ts` the button uses.
+A post with a time is saved as `SCHEDULED` and nothing else happens inside
+the web process: nothing in it runs on a clock. The scheduler is
+`POST /api/cron/publish-due`, which publishes every due post through the same
+`lib/publish.ts` the "Publish now" button uses, and something outside has to
+call it once a minute:
 
-```bash
-npm run scheduler                    # keep running, checks every minute
-npx tsx scripts/scheduler.ts --once  # one pass, for an external cron
-```
+- **On the VPS**, `communication-scheduler.timer` fires
+  `communication-scheduler.service`, a oneshot `curl` against the local port
+  with `Authorization: Bearer $SCHEDULER_SECRET` (both in `deploy/`). Because
+  the endpoint lives in the app, deploying the web service deploys the
+  scheduler; there is no second artifact.
+- **Locally**, `npm run scheduler` (or `npx tsx scripts/scheduler.ts --once`)
+  calls the same function directly, no HTTP and no secret needed.
 
-It is **not deployed** on the VPS today; scheduled posts there wait for
-"Publish now". Running it there is a `communication-scheduler.service` next to
-the web one, with the same `EnvironmentFile` -- not written yet.
+The route sits outside `proxy.ts`'s gate -- a timer has no browser session --
+and carries its own: the bearer token must equal `SCHEDULER_SECRET`. With the
+variable unset the route answers 503 and scheduled posts simply wait for
+"Publish now".
+
+A post whose targets all fail flips to `FAILED` and drops out of the due
+query, so a broken token is not retried every minute forever; "Publish now"
+on the list is the manual retry.
 
 ## Signing in
 
@@ -159,7 +170,7 @@ short version:
 | | |
 |---|---|
 | Live URL | https://comm.skalable.fr |
-| Service | `communication-web.service` on **127.0.0.1:3001** |
+| Service | `communication-web.service` on **127.0.0.1:3001**; `communication-scheduler.timer` calls it once a minute |
 | Release root | `/srv/communication/releases/<sha>`, symlinked as `current` |
 | Config | `/srv/communication/shared/env` |
 | Database | `/srv/communication/shared/data/app.db` (SQLite), snapshotted before every migration into `shared/backups` |
@@ -190,6 +201,7 @@ monorepo, which is gone. This tree was reconstructed on 15 September 2026 from:
   parts a bundle cannot contain (`scripts/`, `deploy/provision.sh`, CI).
 
 What could not be recovered: the original README and any other docs, and any
-script that was never bundled. `scripts/scheduler.ts` is new -- `node-cron`
-was in the original `devDependencies`, so something like it existed, but this
-one is written fresh.
+script that was never bundled. The scheduler (`app/api/cron`, the systemd
+timer, `scripts/scheduler.ts`) is new -- `node-cron` was in the original
+`devDependencies`, so something like it existed, but nothing was deployed and
+this one is written fresh.
