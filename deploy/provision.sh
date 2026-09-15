@@ -87,14 +87,26 @@ echo "==> sudoers for the deploy"
 # remote-deploy.sh restarts the service over SSH, and installs any systemd
 # unit that changed in the release (from ${ROOT}/units, shipped by the
 # workflow). Grant exactly those commands, rather than relying on the box's
-# current blanket passwordless sudo.
-sudo tee /etc/sudoers.d/communication-deploy >/dev/null <<SUDOEOF
+# current blanket passwordless sudo. Every argument is spelled out: sudo
+# 1.9.10+ rejects wildcards in command arguments, so the units are listed one
+# by one and must match remote-deploy.sh's invocations byte for byte.
+UNITS="communication-web.service communication-scheduler.service communication-scheduler.timer communication-metrics.service communication-metrics.timer"
+install_rules=""
+for unit in ${UNITS}; do
+  install_rules="${install_rules}, /usr/bin/install -m 644 -o root -g root ${ROOT}/units/${unit} /etc/systemd/system/${unit}"
+done
+sudoers_tmp="$(mktemp)"
+cat > "${sudoers_tmp}" <<SUDOEOF
 ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}, /usr/bin/systemctl status ${SERVICE}
-ubuntu ALL=(root) NOPASSWD: /usr/bin/install -m 644 -o root -g root ${ROOT}/units/communication-*.service /etc/systemd/system/communication-*.service, /usr/bin/install -m 644 -o root -g root ${ROOT}/units/communication-*.timer /etc/systemd/system/communication-*.timer
 ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now communication-scheduler.timer communication-metrics.timer, /usr/bin/systemctl restart communication-scheduler.timer, /usr/bin/systemctl restart communication-metrics.timer
+ubuntu ALL=(root) NOPASSWD: ${install_rules#, }
 SUDOEOF
-sudo chmod 440 /etc/sudoers.d/communication-deploy
-sudo visudo -c -f /etc/sudoers.d/communication-deploy
+# Validate BEFORE it lands in sudoers.d: a file with a syntax error there is
+# ignored with a warning on every sudo, or worse, and would sit until noticed.
+sudo visudo -c -q -f "${sudoers_tmp}"
+sudo install -m 440 -o root -g root "${sudoers_tmp}" /etc/sudoers.d/communication-deploy
+rm -f "${sudoers_tmp}"
+sudo visudo -c -q
 
 echo "==> systemd units"
 sudo cp "$(dirname "$0")/communication-web.service" "/etc/systemd/system/${SERVICE}.service"
