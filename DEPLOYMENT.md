@@ -32,6 +32,8 @@ Layout under `/srv/communication`:
 
 ```
 bin/remote-deploy.sh      installed by the workflow on every deploy
+units/                    the systemd units from deploy/, shipped on every deploy;
+                          remote-deploy.sh installs the ones that changed
 current -> releases/<sha>
 releases/<sha>/           server.js, .next/, node_modules/, public/
 migrator/                 prisma CLI + prisma/ + prisma.config.ts, for migrate deploy
@@ -91,8 +93,15 @@ DEPLOY_PUBKEY="$(cat ~/.ssh/communication_deploy.pub)" \
 
 It creates the directory tree, writes `shared/env` with `CHANGE_ME`
 placeholders (and leaves an existing one alone), installs the deploy key, a
-sudoers rule limited to restarting this service, the systemd unit, and -- once
+sudoers rule limited to what `remote-deploy.sh` runs (restart the service,
+install a unit, reload, enable the timers), the systemd units, and -- once
 the certificate exists -- the nginx site.
+
+After that first install the units are owned by deploys, not by
+`provision.sh`: the workflow ships `deploy/*.service` and `deploy/*.timer` to
+`units/`, and `remote-deploy.sh` installs whichever differ from
+`/etc/systemd/system`, reloads, enables both timers and restarts a changed
+one. Editing a unit is therefore a normal commit to `main`.
 
 ## 3. TLS ordering
 

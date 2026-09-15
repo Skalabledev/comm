@@ -31,6 +31,37 @@ fi
 set -a; . "${SHARED}/env"; set +a
 ( cd "${REMOTE_ROOT}/migrator" && node node_modules/prisma/build/index.js migrate deploy )
 
+# The systemd units ship with every deploy (see the workflow); install the
+# ones that differ from what is in /etc, so a new or changed timer lands with
+# the code that needs it. Done before the swap: the restart below then starts
+# the web service on its current unit. Nothing in provision.sh needs re-running
+# for a unit change -- provision.sh is only the first-time install.
+UNITS="${REMOTE_ROOT}/units"
+TIMERS="communication-scheduler.timer communication-metrics.timer"
+reload=""
+bounce=""
+for unit in "${UNITS}"/*.service "${UNITS}"/*.timer; do
+  [ -f "${unit}" ] || continue
+  name="$(basename "${unit}")"
+  if ! cmp -s "${unit}" "/etc/systemd/system/${name}"; then
+    echo "installing ${name}"
+    sudo install -m 644 -o root -g root "${unit}" "/etc/systemd/system/${name}"
+    reload=1
+    case "${name}" in *.timer) bounce="${bounce} ${name}" ;; esac
+  fi
+done
+if [ -n "${reload}" ]; then
+  sudo systemctl daemon-reload
+fi
+# Idempotent, and what turns a freshly shipped timer on. A changed timer is
+# restarted as well, since enable --now leaves a running one on its old
+# schedule.
+# shellcheck disable=SC2086
+sudo systemctl enable --now ${TIMERS}
+for name in ${bounce}; do
+  sudo systemctl restart "${name}"
+done
+
 ln -sfn "${RELEASE}" "${REMOTE_ROOT}/current"
 sudo systemctl restart "${SERVICE}"
 

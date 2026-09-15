@@ -127,7 +127,7 @@ jobs:
           RELEASE="${REMOTE_ROOT}/releases/${GITHUB_SHA}"
 
           $SSH "${VPS_USER}@${VPS_HOST}" \
-            "mkdir -p '${RELEASE}' '${REMOTE_ROOT}/bin' '${REMOTE_ROOT}/migrator'"
+            "mkdir -p '${RELEASE}' '${REMOTE_ROOT}/bin' '${REMOTE_ROOT}/migrator' '${REMOTE_ROOT}/units'"
 
           rsync -az --delete --rsh="$SSH" \
             release/ "${VPS_USER}@${VPS_HOST}:${RELEASE}/"
@@ -139,6 +139,13 @@ jobs:
 
           rsync -az --rsh="$SSH" \
             deploy/remote-deploy.sh "${VPS_USER}@${VPS_HOST}:${REMOTE_ROOT}/bin/"
+
+          # The systemd units travel with the code: remote-deploy.sh installs
+          # any that changed, so a new timer lands with the release that
+          # needs it instead of waiting for someone to re-run provision.sh.
+          rsync -az --delete --rsh="$SSH" \
+            --include='*.service' --include='*.timer' --exclude='*' \
+            deploy/ "${VPS_USER}@${VPS_HOST}:${REMOTE_ROOT}/units/"
 
       - name: Swap release, restart
         env:

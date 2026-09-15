@@ -16,7 +16,7 @@ DEPLOY_PUBKEY="${DEPLOY_PUBKEY:-}"
 echo "==> directories"
 sudo mkdir -p "${ROOT}"
 sudo chown ubuntu:ubuntu "${ROOT}"
-mkdir -p "${ROOT}/releases" "${ROOT}/bin" "${ROOT}/migrator" \
+mkdir -p "${ROOT}/releases" "${ROOT}/bin" "${ROOT}/migrator" "${ROOT}/units" \
          "${SHARED}" "${SHARED}/data" "${SHARED}/uploads" "${SHARED}/backups"
 chmod 750 "${SHARED}/data" "${SHARED}/backups"
 
@@ -83,11 +83,15 @@ else
   echo "    DEPLOY_PUBKEY not set, skipping"
 fi
 
-echo "==> sudoers for the deploy restart"
-# The workflow restarts the service over SSH. Grant exactly that, rather than
-# relying on the box's current blanket passwordless sudo.
+echo "==> sudoers for the deploy"
+# remote-deploy.sh restarts the service over SSH, and installs any systemd
+# unit that changed in the release (from ${ROOT}/units, shipped by the
+# workflow). Grant exactly those commands, rather than relying on the box's
+# current blanket passwordless sudo.
 sudo tee /etc/sudoers.d/communication-deploy >/dev/null <<SUDOEOF
 ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}, /usr/bin/systemctl status ${SERVICE}
+ubuntu ALL=(root) NOPASSWD: /usr/bin/install -m 644 -o root -g root ${ROOT}/units/communication-*.service /etc/systemd/system/communication-*.service, /usr/bin/install -m 644 -o root -g root ${ROOT}/units/communication-*.timer /etc/systemd/system/communication-*.timer
+ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now communication-scheduler.timer communication-metrics.timer, /usr/bin/systemctl restart communication-scheduler.timer, /usr/bin/systemctl restart communication-metrics.timer
 SUDOEOF
 sudo chmod 440 /etc/sudoers.d/communication-deploy
 sudo visudo -c -f /etc/sudoers.d/communication-deploy
