@@ -24,13 +24,13 @@ jobs:
     timeout-minutes: 20
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # MUST match the VPS's node major. better-sqlite3 is a native addon,
       # compiled here and shipped inside the traced node_modules; a different
       # ABI on the box fails at startup with "was compiled against a different
       # Node.js version". The VPS runs 22.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: "22"
           cache: npm
