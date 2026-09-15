@@ -21,8 +21,12 @@ ln -s "${SHARED}/uploads" "${RELEASE}/public/uploads"
 
 # Back up before migrating. VACUUM INTO is safe against a running writer;
 # a plain cp of a live SQLite file can capture a torn write.
+# VACUUM INTO refuses to overwrite, and a re-run of the workflow (manual
+# dispatch) deploys the same sha again, so drop the earlier snapshot first:
+# the one taken now, just before this migrate, is the one a rollback wants.
 if [ -f "${SHARED}/data/app.db" ]; then
   mkdir -p "${SHARED}/backups"
+  rm -f "${SHARED}/backups/pre-${SHA}.db"
   sqlite3 "${SHARED}/data/app.db" "VACUUM INTO '${SHARED}/backups/pre-${SHA}.db'"
   ls -1t "${SHARED}/backups"/pre-*.db 2>/dev/null | tail -n +11 | xargs -r rm --
 fi
