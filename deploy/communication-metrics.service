@@ -1,0 +1,40 @@
+# /etc/systemd/system/communication-metrics.service
+#
+# One pass of the monitor: asks the running web app to re-read every LinkedIn
+# post's engagement and store a snapshot. Fired by communication-metrics.timer
+# once an hour; never runs on its own.
+#
+# Same shape as communication-scheduler.service: the endpoint lives in the app
+# (app/api/cron/refresh-metrics), the bearer token is SCHEDULER_SECRET from the
+# same env file, and a deploy of communication-web deploys this too.
+
+[Unit]
+Description=Communication monitor (refresh LinkedIn metrics)
+After=communication-web.service
+Requires=communication-web.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=/srv/communication/shared/env
+# --fail turns a 401/503 into a failed unit, so a wrong or missing secret
+# shows up in `systemctl status` rather than as a silent no-op every hour.
+# The pass makes one LinkedIn call per post for members, so give it room.
+ExecStart=/usr/bin/curl --silent --show-error --fail --max-time 600 \
+  -X POST -H "Authorization: Bearer ${SCHEDULER_SECRET}" \
+  http://127.0.0.1:3001/api/cron/refresh-metrics
+
+# --- hardening (mirrors communication-scheduler.service) ---
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+SystemCallArchitectures=native

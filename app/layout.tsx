@@ -47,6 +47,7 @@ export const viewport: Viewport = {
 const NAV = [
   { href: "/", label: "Posts" },
   { href: "/compose", label: "Compose" },
+  { href: "/monitor", label: "Monitor" },
   { href: "/accounts", label: "Accounts" },
 ];
 

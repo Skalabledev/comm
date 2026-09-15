@@ -75,5 +75,35 @@ model PostTarget {
   errorMessage String?
   sentAt       DateTime?
 
+  // Monitoring (lib/monitor.ts). When the last metrics refresh failed for
+  // this target, why; null once one succeeds. metricsCheckedAt is the last
+  // attempt either way, so a target that keeps failing is still visibly
+  // "checked" rather than looking forgotten.
+  metricsError     String?
+  metricsCheckedAt DateTime?
+
+  metrics MetricSnapshot[]
+
   @@unique([postId, accountId])
+}
+
+// One reading of a published target's engagement, as LinkedIn reported it at
+// fetchedAt. Kept as a history rather than overwritten so the monitor page can
+// show movement since the previous refresh. Every count is nullable: which
+// ones LinkedIn returns depends on the account type and the scopes granted
+// (see README, "Monitoring"), and "not reported" must stay distinct from 0.
+model MetricSnapshot {
+  id        String     @id @default(cuid())
+  target    PostTarget @relation(fields: [targetId], references: [id], onDelete: Cascade)
+  targetId  String
+  fetchedAt DateTime   @default(now())
+
+  impressions       Int?
+  uniqueImpressions Int?
+  reactions         Int?
+  comments          Int?
+  reshares          Int?
+  clicks            Int?
+
+  @@index([targetId, fetchedAt])
 }

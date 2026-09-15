@@ -42,7 +42,7 @@ LinkedIn is off locally until the `LINKEDIN_*` block is filled in -- see
 
 ```bash
 npm test                  # pins the two session-token formats (see below)
-npm run scheduler         # publishes scheduled posts when due; see "Scheduling"
+npm run scheduler         # publishes due posts, refreshes metrics hourly; see "Scheduling" and "Monitoring"
 ```
 
 ## Routes
@@ -51,23 +51,26 @@ npm run scheduler         # publishes scheduled posts when due; see "Scheduling"
 |---|---|
 | `/` | The post list, newest first, with each target's status and a "Publish now" button on anything not yet out. Requires a session. |
 | `/compose` | Content, an optional attachment, the accounts to post to, and an optional time. Saves as `DRAFT`, or `SCHEDULED` when a time is set. |
+| `/monitor` | Every post that went out to LinkedIn, with its impressions, reach, reactions, comments, reshares and clicks as LinkedIn last reported them, and the movement since the reading before. "Refresh now" re-reads on the spot. |
 | `/accounts` | Connected accounts. Connects LinkedIn by OAuth, adds a LinkedIn Page on top of a connected member, and takes other networks' tokens by hand. |
 | `/login` | This app's own username/password form. Unauthenticated. |
 | `/api/auth/linkedin/start` | Sets the OAuth `state` cookie and sends the browser to LinkedIn. `/api/auth/linkedin/callback` finishes it and upserts the account. Both gated: only a signed-in operator connects accounts. |
 | `/api/cron/publish-due` | `POST` with `Authorization: Bearer $SCHEDULER_SECRET`: publishes every scheduled post whose time has come. What the systemd timer calls; see "Scheduling". |
+| `/api/cron/refresh-metrics` | `POST`, same bearer: re-reads engagement for every LinkedIn post and stores a snapshot. Called once an hour; see "Monitoring". |
 
 Everything except `/login`, `/api/cron/*` (which has its own bearer gate) and
 Next's own assets is gated by `proxy.ts`.
 
 ## The data model
 
-Three tables, in SQLite (`prisma/schema.prisma`):
+Four tables, in SQLite (`prisma/schema.prisma`):
 
 | | |
 |---|---|
 | `Account` | One row per destination: network, label, the network's own id (`externalId`), the token. `authorUrn` is LinkedIn-only and turns a member's token into a Page account. `(network, externalId)` is unique, so reconnecting refreshes the token rather than duplicating the row. |
 | `Post` | The content, an optional attachment (`mediaUrl` under `public/uploads`, plus its type and original name), a status and an optional `scheduledAt`. |
-| `PostTarget` | One per (post, account): its own status, the remote post id once it is out, and the error message when it is not. |
+| `PostTarget` | One per (post, account): its own status, the remote post id once it is out, and the error message when it is not. `metricsCheckedAt` / `metricsError` record the last attempt to read it back. |
+| `MetricSnapshot` | One reading of a target's engagement, as LinkedIn reported it at `fetchedAt`. Kept as a history so the monitor can show movement. Every count is nullable, because which ones LinkedIn returns depends on the account and its scopes -- "not reported" is not 0. |
 
 A post's status is derived from its targets after each publish attempt
 (`lib/publish.ts`): all `POSTED` means `POSTED`, any `FAILED` means `FAILED`,
@@ -94,10 +97,13 @@ Posting **as a Page** needs `w_organization_social`, which is part of the
 Community Management API and has to be approved by LinkedIn. Until it is,
 leave `LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED` unset: asking for a scope the
 app has not been granted makes the whole consent screen fail. Once approved,
-set it to `true`, reconnect the member so the new scope lands on the token,
-then "Add LinkedIn Page" with the numeric organization id from the Page's
-admin URL. A Page account borrows the member's token and only differs in
-`authorUrn` (`urn:li:organization:<id>`).
+set it to `true` and reconnect the member so the new scopes land on the
+token. "Add LinkedIn Page" on `/accounts` then lists the Pages that member
+administers (`GET /rest/organizationAcls`, needing `rw_organization_admin`)
+and adds the chosen one; if LinkedIn refuses the listing -- typically a token
+from before the approval -- the form falls back to the numeric organization
+id from the Page's admin URL. A Page account borrows the member's token and
+only differs in `authorUrn` (`urn:li:organization:<id>`).
 
 Publishing (`lib/linkedin.ts`) speaks the versioned REST API
 (`LinkedIn-Version: 202606`). LinkedIn retires a version roughly a year after
@@ -130,6 +136,42 @@ variable unset the route answers 503 and scheduled posts simply wait for
 A post whose targets all fail flips to `FAILED` and drops out of the due
 query, so a broken token is not retried every minute forever; "Publish now"
 on the list is the manual retry.
+
+## Monitoring
+
+`/monitor` lists every target that went out to LinkedIn and what LinkedIn
+says about it. The numbers come from three read endpoints in `lib/linkedin.ts`,
+chosen by `lib/monitor.ts` according to the account:
+
+| Account | Endpoint | Scope | Gives |
+|---|---|---|---|
+| Member | `memberCreatorPostAnalytics` | `r_member_postAnalytics` | impressions, members reached, reactions, comments, reshares |
+| Page | `organizationalEntityShareStatistics` | `rw_organization_admin` | impressions, unique impressions, reactions, comments, reshares, clicks |
+| Page, fallback | `socialActions` (batch) | `r_organization_social` | reactions, comments |
+
+All three are part of the Community Management API, so they need the same
+approval as posting as a Page: with `LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED`
+set to `true` the OAuth start asks for the scopes, and a member connected
+**before** the flag was flipped has to reconnect for the new scopes to land
+on the token. Until then every read comes back 403, which the page shows
+under the post with a pointer here; nothing else breaks, and publishing is
+unaffected. LinkedIn keeps `r_member_social` (reading a member's own
+reactions and comments the cheap way) for partners, which is why members go
+through the analytics API and cost one call per metric.
+
+Each successful read is a `MetricSnapshot`; the page shows the newest and
+the difference to the one before it, per post and summed at the top. A
+failed read is recorded on the target (`metricsError`) and does not touch its
+history. Rows are read once an hour:
+
+- **On the VPS**, `communication-metrics.timer` fires
+  `communication-metrics.service`, a `curl` against
+  `POST /api/cron/refresh-metrics` with the same `SCHEDULER_SECRET` bearer as
+  the scheduler (both in `deploy/`).
+- **Locally**, `npm run scheduler` includes the hourly pass, and
+  `npx tsx scripts/scheduler.ts --metrics` runs one and exits.
+
+"Refresh now" on the page runs the same pass on demand.
 
 ## Signing in
 

@@ -10,7 +10,12 @@ import {
   PanelTitle,
 } from "@/components/ui/panel";
 import { addLinkedInPage, createAccount, deleteAccount } from "@/lib/actions";
+import {
+  isLinkedInCommunityManagementApproved,
+  listLinkedInPages,
+} from "@/lib/linkedin";
 import { prisma } from "@/lib/prisma";
+import type { Account } from "@/app/generated/prisma/client";
 
 // LinkedIn is not in this list: it connects through OAuth, above the form.
 const MANUAL_NETWORKS = [
@@ -28,6 +33,51 @@ const ERRORS: Record<string, string> = {
     "LinkedIn connection failed. Check the server logs for details.",
 };
 
+type PagePicker = {
+  /** One entry per Page not yet added, value = "<sourceAccountId>:<orgId>". */
+  options: { value: string; label: string }[];
+  /** Members whose Pages could not be listed, by label. */
+  failures: string[];
+};
+
+/**
+ * Asks LinkedIn which Pages each connected member administers. A member
+ * whose token predates the Community Management approval gets a 403 from
+ * LinkedIn; that is reported per member rather than failing the page, since
+ * the fix (reconnect) is theirs to do.
+ */
+async function loadPagePicker(
+  members: Account[],
+  existing: Account[],
+): Promise<PagePicker> {
+  const added = new Set(existing.map((a) => a.authorUrn));
+  const picker: PagePicker = { options: [], failures: [] };
+
+  await Promise.all(
+    members.map(async (member) => {
+      try {
+        const pages = await listLinkedInPages(member.accessToken);
+        for (const page of pages) {
+          if (added.has(`urn:li:organization:${page.id}`)) continue;
+          picker.options.push({
+            value: `${member.id}:${page.id}`,
+            label:
+              members.length > 1
+                ? `${page.name} — via ${member.label}`
+                : page.name,
+          });
+        }
+      } catch (err) {
+        console.error(`Listing LinkedIn Pages for ${member.label} failed`, err);
+        picker.failures.push(member.label);
+      }
+    }),
+  );
+
+  picker.options.sort((a, b) => a.label.localeCompare(b.label));
+  return picker;
+}
+
 export default async function AccountsPage({
   searchParams,
 }: PageProps<"/accounts">) {
@@ -44,6 +94,17 @@ export default async function AccountsPage({
   const linkedInMembers = accounts.filter(
     (a) => a.network === "LINKEDIN" && !a.authorUrn,
   );
+  const linkedInPages = accounts.filter(
+    (a) => a.network === "LINKEDIN" && a.authorUrn,
+  );
+
+  // Without the flag the tokens cannot have the listing scope, so don't ask;
+  // the panel falls back to typing the organization id.
+  const pagePicker =
+    linkedInMembers.length > 0 && isLinkedInCommunityManagementApproved()
+      ? await loadPagePicker(linkedInMembers, linkedInPages)
+      : null;
+  const showManualPageForm = !pagePicker || pagePicker.failures.length > 0;
 
   return (
     <div className="flex flex-col gap-10">
@@ -136,40 +197,91 @@ export default async function AccountsPage({
 
       {linkedInMembers.length > 0 && (
         <Panel>
-          <form action={addLinkedInPage} className="flex flex-col gap-7">
-            <div className="flex flex-col gap-2.5">
-              <PanelTitle>Add LinkedIn Page</PanelTitle>
-              <PanelDescription>
-                Requires your LinkedIn app to have Community Management API
-                access approved (see LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED in
-                .env) and the connected account below to be an admin of the
-                Page. Until approval lands, publishing with this account will
-                fail with a permission error from LinkedIn.
-              </PanelDescription>
-            </div>
-            <Field label="Post using token from">
-              <Select name="sourceAccountId" required>
-                {linkedInMembers.map((account) => (
-                  <option key={account.id} value={account.id}>
-                    {account.label}
-                  </option>
-                ))}
-              </Select>
-            </Field>
-            <Field label="Page label">
-              <Input name="label" required placeholder="e.g. Acme Inc." />
-            </Field>
-            <Field label="Organization ID">
-              <Input
-                name="organizationId"
-                required
-                placeholder="the numeric id from your Page's admin URL"
-              />
-            </Field>
-            <Button type="submit" className="self-start">
-              Add Page
-            </Button>
-          </form>
+          <div className="flex flex-col gap-2.5">
+            <PanelTitle>Add LinkedIn Page</PanelTitle>
+            <PanelDescription>
+              {pagePicker
+                ? "Pages the connected accounts administer on LinkedIn. Posts targeted at a Page go out as the Page, using that member's token."
+                : "Requires your LinkedIn app to have Community Management API access approved (see LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED in .env) and the connected account below to be an admin of the Page. Until approval lands, publishing with this account will fail with a permission error from LinkedIn."}
+            </PanelDescription>
+          </div>
+
+          {pagePicker?.failures.map((label) => (
+            <Notice key={label} tone="error" label="Couldn't list Pages">
+              LinkedIn refused to list the Pages {label} administers. If that
+              account was connected before Community Management access was
+              approved, reconnect it so the token picks up the new scopes — or
+              add the Page by its organization id below.
+            </Notice>
+          ))}
+
+          {pagePicker && pagePicker.options.length > 0 && (
+            <form action={addLinkedInPage} className="flex flex-col gap-7">
+              <Field label="Page">
+                <Select name="page" required>
+                  {pagePicker.options.map((option) => (
+                    <option key={option.value} value={option.value}>
+                      {option.label}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field
+                label="Label"
+                hint="Optional — defaults to the Page's name on LinkedIn."
+              >
+                <Input name="label" placeholder="e.g. Skalable" />
+              </Field>
+              <Button type="submit" className="self-start">
+                Add Page
+              </Button>
+            </form>
+          )}
+
+          {pagePicker &&
+            pagePicker.options.length === 0 &&
+            !showManualPageForm && (
+              <p className="text-[15px] text-muted-foreground">
+                Every Page the connected accounts administer is already added.
+              </p>
+            )}
+
+          {showManualPageForm && (
+            <form action={addLinkedInPage} className="flex flex-col gap-7">
+              {pagePicker && pagePicker.options.length > 0 && (
+                <h3 className="font-mono text-[10.5px] tracking-[0.16em] text-subtle uppercase">
+                  Or by organization id
+                </h3>
+              )}
+              <Field label="Post using token from">
+                <Select name="sourceAccountId" required>
+                  {linkedInMembers.map((account) => (
+                    <option key={account.id} value={account.id}>
+                      {account.label}
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Page label">
+                <Input name="label" placeholder="e.g. Skalable" />
+              </Field>
+              <Field
+                label="Organization ID"
+                hint="The numeric id in the Page's admin URL, linkedin.com/company/<id>/admin/."
+              >
+                <Input
+                  name="organizationId"
+                  required
+                  inputMode="numeric"
+                  pattern="[0-9]+"
+                  placeholder="e.g. 12345678"
+                />
+              </Field>
+              <Button type="submit" className="self-start">
+                Add Page
+              </Button>
+            </form>
+          )}
         </Panel>
       )}
 

@@ -2,7 +2,9 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { listLinkedInPages } from "@/lib/linkedin";
 import { prisma } from "@/lib/prisma";
+import { refreshLinkedInMetrics } from "@/lib/monitor";
 import { publishPost } from "@/lib/publish";
 import { saveUpload } from "@/lib/uploads";
 import type { Network } from "@/app/generated/prisma/client";
@@ -46,20 +48,29 @@ export async function createAccount(formData: FormData) {
  * A LinkedIn Page is not a separate login: it is the same member token used
  * with an organization urn as the author. So a Page account borrows the token
  * of a connected personal account, and only differs in `authorUrn`.
+ *
+ * The form on /accounts submits either `page` ("<sourceAccountId>:<orgId>",
+ * from the picker fed by listLinkedInPages) or, when the picker could not
+ * load, `sourceAccountId` and `organizationId` typed by hand.
  */
 export async function addLinkedInPage(formData: FormData) {
-  const sourceAccountId = formData.get("sourceAccountId");
-  const organizationId = formData.get("organizationId");
+  const page = formData.get("page");
   const label = formData.get("label");
 
-  if (
-    typeof sourceAccountId !== "string" ||
-    typeof organizationId !== "string" ||
-    typeof label !== "string" ||
-    !sourceAccountId ||
-    !organizationId ||
-    !label
-  ) {
+  let sourceAccountId: string;
+  let organizationId: string;
+  if (typeof page === "string" && page) {
+    [sourceAccountId, organizationId] = page.split(":", 2);
+  } else {
+    const source = formData.get("sourceAccountId");
+    const org = formData.get("organizationId");
+    if (typeof source !== "string" || typeof org !== "string") {
+      throw new Error("Missing required LinkedIn Page fields");
+    }
+    sourceAccountId = source;
+    organizationId = org.trim();
+  }
+  if (!sourceAccountId || !/^\d+$/.test(organizationId)) {
     throw new Error("Missing required LinkedIn Page fields");
   }
 
@@ -67,16 +78,32 @@ export async function addLinkedInPage(formData: FormData) {
     where: { id: sourceAccountId },
   });
 
-  await prisma.account.create({
-    data: {
-      network: "LINKEDIN",
-      label,
-      externalId: organizationId,
-      authorUrn: `urn:li:organization:${organizationId}`,
-      accessToken: source.accessToken,
-      refreshToken: source.refreshToken,
-      expiresAt: source.expiresAt,
+  // The label defaults to the Page's name on LinkedIn. Looking it up here
+  // rather than trusting a hidden field also confirms the member still
+  // administers that Page; a manual entry without the scope just falls back.
+  let resolvedLabel = typeof label === "string" ? label.trim() : "";
+  if (!resolvedLabel) {
+    const pages = await listLinkedInPages(source.accessToken).catch(() => []);
+    resolvedLabel =
+      pages.find((p) => p.id === organizationId)?.name ??
+      `LinkedIn Page ${organizationId}`;
+  }
+
+  // (network, externalId) is unique: re-adding a Page refreshes its borrowed
+  // token (e.g. after the member reconnected) rather than failing.
+  const data = {
+    label: resolvedLabel,
+    authorUrn: `urn:li:organization:${organizationId}`,
+    accessToken: source.accessToken,
+    refreshToken: source.refreshToken,
+    expiresAt: source.expiresAt,
+  };
+  await prisma.account.upsert({
+    where: {
+      network_externalId: { network: "LINKEDIN", externalId: organizationId },
     },
+    create: { network: "LINKEDIN", externalId: organizationId, ...data },
+    update: data,
   });
 
   revalidatePath("/accounts");
@@ -141,4 +168,12 @@ export async function publishPostNow(formData: FormData) {
 
   await publishPost(postId);
   revalidatePath("/");
+}
+
+// --- monitoring -------------------------------------------------------------
+
+/** The "Refresh now" button on /monitor: same pass as the hourly cron. */
+export async function refreshMetricsNow() {
+  await refreshLinkedInMetrics();
+  revalidatePath("/monitor");
 }

@@ -1,0 +1,19 @@
+# /etc/systemd/system/communication-metrics.timer
+#
+# Runs communication-metrics.service once an hour. LinkedIn's own analytics
+# lag by hours, so anything more frequent would mostly re-read the same
+# numbers; the Monitor page has "Refresh now" for the moments that matter.
+
+[Unit]
+Description=Refresh the Communication LinkedIn metrics every hour
+
+[Timer]
+OnCalendar=hourly
+# Spread the tick so it does not land on the same second as the minutely
+# scheduler, and catch up after a reboot: an hour's worth of movement is
+# worth having.
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

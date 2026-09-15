@@ -20,6 +20,7 @@ the only thing listening on the outside.
 | `skalable-web` | 3000 | skalable.fr, the public site |
 | `communication-web` | **3001** | this app |
 | `communication-scheduler.timer` | -- | curls `/api/cron/publish-due` on :3001 once a minute |
+| `communication-metrics.timer` | -- | curls `/api/cron/refresh-metrics` on :3001 once an hour |
 | `saas-web` | 3002 | the portal |
 | `client-manager-api` / `-web` | 3010 / 3011 | the CRM |
 
@@ -133,12 +134,12 @@ never `$` as a separator.
 | `PORTAL_AUTH_SECRET` | Must equal the portal's `AUTH_SECRET` byte for byte, or single sign-on stops with `?error=sso` on the login page. Empty turns SSO off. |
 | `PORTAL_LOGIN_URL` | `https://saas.skalable.fr/login`. |
 | `PORTAL_TOOL_ID` | `communication`, the id in the portal's `lib/tools.ts`. |
-| `SCHEDULER_SECRET` | Bearer token the timer presents to `/api/cron/publish-due`. Empty means the endpoint refuses everyone and scheduled posts wait for "Publish now". |
+| `SCHEDULER_SECRET` | Bearer token both timers present to `/api/cron/publish-due` and `/api/cron/refresh-metrics`. Empty means the endpoints refuse everyone: scheduled posts wait for "Publish now", metrics for "Refresh now". |
 | `BLUESKY_SERVICE_URL` | Reserved; not read by anything yet. |
 
 After editing: `sudo systemctl restart communication-web`. No rebuild, no
-deploy -- everything is read at request time. (The scheduler unit reads the
-file afresh on every tick, so it needs no restart.)
+deploy -- everything is read at request time. (The timer units read the
+file afresh on every tick, so they need no restart.)
 
 ## 5. Operating it
 
@@ -146,10 +147,12 @@ file afresh on every tick, so it needs no restart.)
 sudo systemctl status communication-web
 sudo journalctl -u communication-web -n 100 --no-pager -f
 
-systemctl list-timers communication-scheduler.timer   # next/last tick
+systemctl list-timers 'communication-*'               # next/last tick of each timer
 sudo journalctl -u communication-scheduler -n 20      # each tick's curl; a failed
                                                       # unit means 401/503 -- check
                                                       # SCHEDULER_SECRET
+sudo journalctl -u communication-metrics -n 5         # the hourly metrics pass
+sudo journalctl -u communication-web | grep monitor   # what LinkedIn answered
 
 ls -1dt /srv/communication/releases/*/        # newest first
 ln -sfn /srv/communication/releases/<sha> /srv/communication/current   # manual rollback

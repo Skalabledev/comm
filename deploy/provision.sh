@@ -58,11 +58,12 @@ PORTAL_LOGIN_URL=https://saas.skalable.fr/login
 # checked against it.
 PORTAL_TOOL_ID=communication
 
-# Bearer token communication-scheduler.timer presents to
-# POST /api/cron/publish-due once a minute. Any 32+ character random string:
+# Bearer token the timers present to POST /api/cron/publish-due (once a
+# minute) and POST /api/cron/refresh-metrics (once an hour). Any 32+
+# character random string:
 #   openssl rand -base64 32
-# Empty leaves the endpoint refusing everyone, and scheduled posts wait for
-# "Publish now".
+# Empty leaves both endpoints refusing everyone: scheduled posts wait for
+# "Publish now" and metrics for "Refresh now".
 SCHEDULER_SECRET=CHANGE_ME
 ENVEOF
   echo "    created ${SHARED}/env -- FILL IN THE CHANGE_ME VALUES"
@@ -95,11 +96,14 @@ echo "==> systemd units"
 sudo cp "$(dirname "$0")/communication-web.service" "/etc/systemd/system/${SERVICE}.service"
 sudo cp "$(dirname "$0")/communication-scheduler.service" /etc/systemd/system/
 sudo cp "$(dirname "$0")/communication-scheduler.timer" /etc/systemd/system/
+sudo cp "$(dirname "$0")/communication-metrics.service" /etc/systemd/system/
+sudo cp "$(dirname "$0")/communication-metrics.timer" /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable "${SERVICE}"
-# The timer only fires once the web service is up; enabling it before the
-# first release exists is harmless (the unit fails, the next minute retries).
+# The timers only fire once the web service is up; enabling them before the
+# first release exists is harmless (the unit fails, the next tick retries).
 sudo systemctl enable --now communication-scheduler.timer
+sudo systemctl enable --now communication-metrics.timer
 
 echo "==> nginx site"
 # Only install once the certificate exists. nginx-communication.conf references
