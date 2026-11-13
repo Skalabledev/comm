@@ -159,13 +159,21 @@ last_archive=""
 shopt -s nullglob
 for f in "${BACKUP_DIR}/${PREFIX}-"[0-9]*T*Z.tar.gz; do last_archive="${f}"; done
 shopt -u nullglob
+# Each measure on its own line with its own failure message: inside $(( ))
+# a failed command would only show up as an arithmetic error.
 if [ -n "${last_archive}" ]; then
-  estimate_kb=$(( $(stat -c %s -- "${last_archive}") / 1024 + 1 ))
+  base_bytes="$(stat -c %s -- "${last_archive}")" || fail "could not stat ${last_archive}"
+  estimate_kb=$(( base_bytes / 1024 + 1 ))
 else
-  estimate_kb=$(( $(stat -c %s -- "${snapshot}") / 1024 + $(du -sk -- "${BACKUP_UPLOADS}" | cut -f1) + 1 ))
+  base_bytes="$(stat -c %s -- "${snapshot}")" || fail "could not stat the snapshot ${snapshot}"
+  uploads_kb="$(du -sk -- "${BACKUP_UPLOADS}" | cut -f1)" \
+    || fail "could not measure ${BACKUP_UPLOADS} (an unreadable upload? see above)"
+  case "${uploads_kb}" in ''|*[!0-9]*) fail "could not measure ${BACKUP_UPLOADS}" ;; esac
+  estimate_kb=$(( base_bytes / 1024 + uploads_kb + 1 ))
 fi
 need_kb=$(( 2 * estimate_kb + margin_kb ))
-avail_kb="$(df -Pk -- "${BACKUP_DIR}" | awk 'NR == 2 { print $4 }')"
+avail_kb="$(df -Pk -- "${BACKUP_DIR}" | awk 'NR == 2 { print $4 }')" \
+  || fail "could not read the free space of ${BACKUP_DIR}"
 case "${avail_kb}" in ''|*[!0-9]*) fail "could not read the free space of ${BACKUP_DIR}" ;; esac
 [ "${avail_kb}" -ge "${need_kb}" ] \
   || fail "not enough free space in ${BACKUP_DIR}: ${avail_kb} KiB free, ${need_kb} KiB wanted (2 x ${estimate_kb} KiB + ${margin_kb} KiB margin)"

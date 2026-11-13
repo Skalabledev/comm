@@ -97,8 +97,11 @@ rule, the units, the backup script), so it refuses a tree with uncommitted
 changes to tracked files, fetches `origin/main` and, if HEAD is not exactly
 that commit, shows the difference and goes on only once you type the
 commit's first 12 characters. Clean is not enough on its own: `ubuntu` owns
-the checkout and can commit in it. It prints `origin`'s URL and the commit it
-installs from -- check both against GitHub.
+the checkout and can commit in it. It prints `origin`'s URL, any
+`core.sshCommand` / `url.*` rewrite in the checkout's git config, and the
+commit it installs from -- check them. The real check is `git ls-remote`
+run from your own machine (below): `ubuntu` controls everything the box
+itself can tell you.
 
 The box clones with a **read-only key of its own**, not your forwarded agent
 (`ssh -A` would let anything running as `ubuntu` use every key you hold for
@@ -113,6 +116,18 @@ cat ~/.ssh/comm_readonly.pub
 GIT_SSH_COMMAND='ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes' \
   git clone git@github.com:Skalabledev/comm.git ~/comm
 git -C ~/comm config core.sshCommand 'ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes'
+```
+
+If `~/comm` is already there (this repository does not record how it was
+first put on the box), keep it and point it at the read-only key instead of
+cloning again:
+
+```bash
+git -C ~/comm remote -v                  # must be Skalabledev/comm on github.com
+git -C ~/comm remote set-url origin git@github.com:Skalabledev/comm.git   # if not
+git -C ~/comm config core.sshCommand 'ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes'
+git -C ~/comm status                     # clean, on main
+git -C ~/comm pull --ff-only
 ```
 
 (Or clone over HTTPS with a fine-grained token limited to read access on
@@ -477,10 +492,11 @@ as root.** `shared/`, `data/` and `uploads/` belong to `ubuntu`, so any
 component under them can be a symlink `ubuntu` planted: a root `rsync`, `mv`
 or `install` there would follow it and write wherever it points
 (`/etc/cron.d`, say). Done as `ubuntu`, a planted link can only lead where
-`ubuntu` could write anyway. Root is used for two things only: reading the
-archive out of `/var/backups/communication` (`sudo cat`, into a pipe) and
-`systemctl`. The working directory is `ubuntu`'s own and private (`mktemp -d`
-is 0700), never `/tmp`.
+`ubuntu` could write anyway. The archive is read out of
+`/var/backups/communication` as its owner, `comm-backup` (`sudo -u
+comm-backup cat`, into a pipe), so root itself is only ever `systemctl`. The
+working directory is `ubuntu`'s own and private (`mktemp -d` is 0700), never
+`/tmp`.
 
 On the box, as `ubuntu`:
 
@@ -491,10 +507,10 @@ W="$(mktemp -d ~/restore.XXXXXX)"           # private, 0700
 
 # 1. Unpack the archive into $W. -p keeps the archived modes, so the
 #    restored uploads stay group-readable for the next backup.
-#    a) one of this box's archives: root reads it, ubuntu unpacks it.
-sudo ls -1 /var/backups/communication/                  # pick one
+#    a) one of this box's archives: comm-backup reads it, ubuntu unpacks it.
+sudo -u comm-backup ls -1 /var/backups/communication/   # pick one
 sudo -v                                                  # password now, not mid-pipe
-sudo cat /var/backups/communication/communication-<stamp>.tar.gz | tar -xzp -C "$W"
+sudo -u comm-backup cat /var/backups/communication/communication-<stamp>.tar.gz | tar -xzp -C "$W"
 #    b) an off-box copy: see below, then
 #       tar -xzp -f ~/restore-in/communication-<stamp>.tar.gz -C "$W"
 sqlite3 "$W/app.db" 'PRAGMA integrity_check'            # must print: ok
@@ -513,11 +529,17 @@ done
 install -m 640 "$W/app.db" "$D/app.db"                  # owned by ubuntu
 
 # 4. Uploads: names are random and never reused, so add back what is
-#    missing and delete nothing newer. The app never makes links: the find
-#    must print nothing. If it prints any, or rsync fails (a link refused as
-#    ubuntu, exit 23), stop and look -- the database is already in place.
-find "$U" -type l
-rsync -a --ignore-existing "$W/uploads/" "$U/"
+#    missing and delete nothing newer. The app only ever writes plain files
+#    and folders, so this find, over BOTH trees, must print NOTHING. A link
+#    in the archive would be put back in uploads/, which the app serves as
+#    public/uploads -- a link to shared/env would publish the secrets. A link
+#    already in uploads/ would be followed by rsync (as ubuntu: nothing it
+#    could not write anyway, but not where it belongs). If it prints
+#    anything, stop here and look; the database is already in place.
+find "$W/uploads" "$U" ! -type f ! -type d
+#    Only once the find printed nothing. --no-links: no link is copied,
+#    whatever the find missed.
+rsync -a --no-links --ignore-existing "$W/uploads/" "$U/"
 rm -rf "$W"
 
 # 5. Start again, the backup timer included, and check.
@@ -532,7 +554,9 @@ sudo systemctl start communication-backup.service       # a fresh archive of the
 
 Once satisfied, delete the `*.before-restore-*` files in `$D`. To go back to
 them instead: stop the services as in step 2, `rm "$D/app.db"`, then move
-each `$D/<name>$S` back to `$D/<name>`, and start as in step 5.
+each `$D/<name>$S` back to `$D/<name>`, and start as in step 5. In a new
+shell, `$D` and `$S` are gone: set `D` again and find the suffix with
+`ls "$D"/*.before-restore-*` (`S=.before-restore-<the stamp shown>`).
 
 **From an off-box copy**, decrypt it **on your machine** (the private key
 never goes to the server) and upload the clear archive into a private

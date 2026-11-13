@@ -44,6 +44,11 @@ head="$(git -C "${REPO}" rev-parse HEAD)"
 origin_url="$(git -C "${REPO}" remote get-url origin 2>/dev/null || echo '(no origin)')"
 echo "==> checkout ${REPO} at ${head}"
 echo "    origin: ${origin_url}"
+# How that URL is actually reached: an sshCommand or a url.*.insteadOf in the
+# checkout's config could send the fetch below somewhere else entirely.
+git -C "${REPO}" config --get-regexp '^(core\.sshcommand|url\.)' | sed 's/^/    git config: /' || true
+echo "    ubuntu controls this checkout and its config: the real check is, from YOUR machine,"
+echo "      git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main   (same sha as above)"
 if ! git -C "${REPO}" fetch -q origin main; then
   echo "could not fetch origin/main -- cannot compare ${head} with it" >&2
   mismatch="fetch failed"
