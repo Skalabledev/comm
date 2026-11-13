@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # One-time VPS setup for the Communication app. Run ON THE VPS as `ubuntu`,
-# from a clean checkout of this repository:
+# from a clean checkout of this repository at origin/main, cloned with a
+# read-only key of the box's own (DEPLOYMENT.md section 2, "On the box"):
 #
-#   git clone git@github.com:Skalabledev/comm.git ~/comm
-#   cd ~/comm && DOMAIN=comm.skalable.fr DEPLOY_PUBKEY="ssh-ed25519 AAAA... deploy" ./deploy/provision.sh
+#   cd ~/comm && git pull --ff-only && DOMAIN=comm.skalable.fr DEPLOY_PUBKEY="ssh-ed25519 AAAA... deploy" ./deploy/provision.sh
 #
 # Idempotent: safe to re-run. Does NOT touch skalable-web.service,
 # saas-web.service, client-manager-*.service, or their nginx sites.
@@ -34,7 +34,41 @@ if ! git -C "${REPO}" diff --quiet HEAD --; then
   echo "Refusing to install them as root. Commit, stash or 'git checkout -- .' first." >&2
   exit 1
 fi
-echo "==> installing from ${REPO} at $(git -C "${REPO}" rev-parse HEAD)"
+# Clean is not enough: ubuntu owns this checkout and can commit to it, so a
+# commit made here (by hand, or by whoever got hold of ubuntu) would pass the
+# test above and be installed as root. Compare with what GitHub has on main;
+# anything else is shown, and installed only on an explicit confirmation typed
+# at the terminal. (ubuntu could also repoint `origin` -- hence its URL is
+# printed: check it, and check the sha against GitHub.)
+head="$(git -C "${REPO}" rev-parse HEAD)"
+origin_url="$(git -C "${REPO}" remote get-url origin 2>/dev/null || echo '(no origin)')"
+echo "==> checkout ${REPO} at ${head}"
+echo "    origin: ${origin_url}"
+if ! git -C "${REPO}" fetch -q origin main; then
+  echo "could not fetch origin/main -- cannot compare ${head} with it" >&2
+  mismatch="fetch failed"
+elif [ "$(git -C "${REPO}" rev-parse FETCH_HEAD)" != "${head}" ]; then
+  upstream="$(git -C "${REPO}" rev-parse FETCH_HEAD)"
+  echo "HEAD ${head} is NOT origin/main ${upstream}:" >&2
+  echo "  commits here and not on origin/main:" >&2
+  git -C "${REPO}" log --oneline "${upstream}..${head}" | sed 's/^/    /' >&2
+  echo "  commits on origin/main and not here:" >&2
+  git -C "${REPO}" log --oneline "${head}..${upstream}" | sed 's/^/    /' >&2
+  mismatch="HEAD differs from origin/main"
+else
+  mismatch=""
+fi
+if [ -n "${mismatch}" ]; then
+  # From the terminal only: a pipe or a script cannot say yes for you, and
+  # with no terminal at all this fails, which is the safe answer.
+  printf 'Install %s anyway (%s)? Type its first 12 characters to confirm: ' "${head}" "${mismatch}" >&2
+  read -r answer < /dev/tty || answer=""
+  if [ "${answer}" != "${head:0:12}" ]; then
+    echo "not confirmed -- nothing installed" >&2
+    exit 1
+  fi
+fi
+echo "==> installing from ${REPO} at ${head}"
 
 ROOT=/srv/communication
 SHARED="${ROOT}/shared"
@@ -129,8 +163,11 @@ fi
 echo "==> sudoers for the deploy"
 # remote-deploy.sh restarts the service over SSH, and installs any systemd
 # unit that changed in the release (from ${ROOT}/units, shipped by the
-# workflow). Grant exactly those commands, rather than relying on the box's
-# current blanket passwordless sudo. Every argument is spelled out: sudo
+# workflow). Grant exactly those commands password-free; ubuntu's general
+# sudo asks for a password. Known issue, tracked separately: ${ROOT}/units is
+# writable by ubuntu, so the install rule below lets ubuntu put any unit it
+# likes in /etc/systemd/system without a password -- that is, become root.
+# Every argument is spelled out: sudo
 # 1.9.10+ rejects wildcards in command arguments, so the units are listed one
 # by one and must match remote-deploy.sh's invocations byte for byte.
 UNITS="communication-web.service communication-scheduler.service communication-scheduler.timer communication-metrics.service communication-metrics.timer"
@@ -195,7 +232,11 @@ echo "    user comm-backup, group skalable-backup"
 sudo install -d -m 700 -o comm-backup -g comm-backup /var/backups/communication
 sudo install -d -m 755 -o root -g root /etc/communication /etc/skalable
 sudo install -d -m 750 -o root -g skalable-backup /etc/skalable/backup-remote
-sudo find /etc/skalable/backup-remote -mindepth 1 -type f \
+# find does not follow symlinks (-P, the default), and -type d / -type f skip
+# them: a link in there is left alone, never used to chown what it points to.
+sudo find -P /etc/skalable/backup-remote -mindepth 1 -type d \
+  -exec chown root:skalable-backup {} + -exec chmod 750 {} +
+sudo find -P /etc/skalable/backup-remote -mindepth 1 -type f \
   -exec chown root:skalable-backup {} + -exec chmod 640 {} +
 echo "    /var/backups/communication (comm-backup 0700), /etc/skalable/backup-remote (root:skalable-backup 0750)"
 

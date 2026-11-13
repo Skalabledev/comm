@@ -13,8 +13,9 @@
 #      a torn write)
 #   2. checks the snapshot with PRAGMA integrity_check -- anything but "ok"
 #      fails the run, so a damaged database is never kept as a good backup
-#   3. tars and gzips that snapshot together with the uploads directory into
-#      ONE archive, communication-<UTC stamp>.tar.gz, written as a hidden
+#   3. checks there is room (about twice the last archive, plus a margin),
+#      then tars and gzips that snapshot together with the uploads directory
+#      into ONE archive, communication-<UTC stamp>.tar.gz, written as a hidden
 #      .partial file
 #   4. checks the archive: gzip stream intact, and the app.db inside it is
 #      byte for byte the snapshot that passed step 2
@@ -44,6 +45,8 @@
 #   BACKUP_SSH            rsync's -e command       (ssh -o BatchMode=yes)
 #   RCLONE_CONFIG         read by rclone itself, if BACKUP_TOOL=rclone
 set -euo pipefail
+# Every path below is absolute; start from a directory nobody else controls.
+cd /
 
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/communication}"
 BACKUP_KEEP="${BACKUP_KEEP:-14}"
@@ -63,6 +66,8 @@ fail() { printf 'backup failed: %s\n' "$*" >&2; exit 1; }
 case "${BACKUP_KEEP}" in
   ''|*[!0-9]*) fail "BACKUP_KEEP must be a positive integer, got '${BACKUP_KEEP}'" ;;
 esac
+# Base 10, so a leading zero (08) is not read as a bad octal number below.
+BACKUP_KEEP=$((10#${BACKUP_KEEP}))
 [ "${BACKUP_KEEP}" -ge 1 ] || fail "BACKUP_KEEP must be at least 1"
 
 # Nothing outside the owner reads an archive: it holds the whole database,
@@ -146,6 +151,25 @@ check="$(sqlite3 -bail -readonly "${snapshot}" "PRAGMA integrity_check")" \
 log "snapshot passed integrity_check"
 
 # --- 3-5. archive -----------------------------------------------------------
+# Room for the archive and, later, its encrypted copy: about twice the last
+# archive (or, on a first run, twice the snapshot plus the uploads), plus a
+# margin so a backup never fills the disk the live database sits on.
+margin_kb=$(( 64 * 1024 ))
+last_archive=""
+shopt -s nullglob
+for f in "${BACKUP_DIR}/${PREFIX}-"[0-9]*T*Z.tar.gz; do last_archive="${f}"; done
+shopt -u nullglob
+if [ -n "${last_archive}" ]; then
+  estimate_kb=$(( $(stat -c %s -- "${last_archive}") / 1024 + 1 ))
+else
+  estimate_kb=$(( $(stat -c %s -- "${snapshot}") / 1024 + $(du -sk -- "${BACKUP_UPLOADS}" | cut -f1) + 1 ))
+fi
+need_kb=$(( 2 * estimate_kb + margin_kb ))
+avail_kb="$(df -Pk -- "${BACKUP_DIR}" | awk 'NR == 2 { print $4 }')"
+case "${avail_kb}" in ''|*[!0-9]*) fail "could not read the free space of ${BACKUP_DIR}" ;; esac
+[ "${avail_kb}" -ge "${need_kb}" ] \
+  || fail "not enough free space in ${BACKUP_DIR}: ${avail_kb} KiB free, ${need_kb} KiB wanted (2 x ${estimate_kb} KiB + ${margin_kb} KiB margin)"
+
 log "archiving the snapshot and ${BACKUP_UPLOADS} to ${final}"
 # app.db at the archive root, the uploads under uploads/. Numeric owners: the
 # names mean nothing on the machine that restores. An upload written while
@@ -231,7 +255,12 @@ age -r "${BACKUP_AGE_RECIPIENT}" -o "${encrypted}" -- "${final}" \
 case "${BACKUP_REMOTE_SUBDIR}" in
   ''|.|..|*[!A-Za-z0-9._-]*) fail "BACKUP_REMOTE_SUBDIR must be one plain folder name, got '${BACKUP_REMOTE_SUBDIR}' (local archive kept: ${final})" ;;
 esac
-dest="${BACKUP_REMOTE%/}/${BACKUP_REMOTE_SUBDIR}"
+# "remote:" (an rclone remote's root, or rsync's host: for the login's home)
+# takes the folder straight after the colon; anything else gets a slash.
+case "${BACKUP_REMOTE}" in
+  *:) dest="${BACKUP_REMOTE}${BACKUP_REMOTE_SUBDIR}" ;;
+  *)  dest="${BACKUP_REMOTE%/}/${BACKUP_REMOTE_SUBDIR}" ;;
+esac
 log "copying $(basename -- "${encrypted}") to ${dest}/ with ${BACKUP_TOOL}"
 case "${BACKUP_TOOL}" in
   rclone)
