@@ -107,8 +107,11 @@ tree. It reads every file it installs as root (the seven units, `backup.sh`,
 directory only root can read (`sudo mktemp -d`, removed on exit), and installs
 from there. Each object is re-hashed and must match its id (the commit, the
 trees down to `deploy/`, every file), so neither a file changed in the
-working tree after the checks nor a tampered `.git/objects` gets installed;
-what lands is exactly the commit you compared with GitHub. A file committed
+working tree after the checks nor a tampered `.git/objects` gets installed.
+This guards against stray or accidental changes on the box, **not** against a
+compromised `ubuntu`: it owns `provision.sh` itself, the checkout and its
+`PATH` (a fake `git` would pass these checks). Against that, only your own
+`git ls-remote` comparison, from a healthy `ubuntu` account, counts. A file committed
 as a symlink, or with an unexpected mode (`100644`; `100755` for
 `backup.sh`), is refused.
 
@@ -249,8 +252,8 @@ is closed once the new rule is in place. `ubuntu` is still the **admin
 account**, `(ALL : ALL) ALL` with its password: a shell as `ubuntu` cannot use
 it directly, but it can wait for the admin -- alias `sudo` in `~/.bashrc`,
 put a fake `sudo` first on `PATH`, plant something in a checkout the admin
-then runs with sudo (including `~/comm` before a `provision.sh` run, hence
-the checks above) -- and capture the password or the root shell. Treat a
+then runs with sudo (including `~/comm` before a `provision.sh` run; the
+checks above do not stop a compromised `ubuntu`) -- and capture the password or the root shell. Treat a
 compromise of `ubuntu` as serious still; the next step is a dedicated
 `deploy` user, without a password sudo, for CI keys, separate from the admin.
 

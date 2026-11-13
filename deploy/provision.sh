@@ -83,7 +83,10 @@ echo "==> installing from ${REPO} at ${head}"
 # symlink (deploy/x.service -> /etc/shadow), would otherwise be copied as root.
 # ubuntu also owns .git/objects, so each object read is re-hashed and must
 # match its id: the commit, the trees down to deploy/, and every file. What is
-# installed is then exactly ${head} as GitHub has it, whatever the box did.
+# installed is then exactly ${head}, unless ubuntu itself is compromised: it
+# owns this script, its checkout and its PATH (a fake git would pass these
+# checks). Against that, only the admin's own `git ls-remote` comparison, made
+# from a healthy ubuntu account, counts -- see DEPLOYMENT.md.
 STAGE="$(sudo mktemp -d)"
 trap 'sudo rm -rf -- "${STAGE}"' EXIT
 staging_fail() { echo "refusing to install: $*" >&2; exit 1; }
@@ -135,6 +138,11 @@ ROOT=/srv/communication
 SHARED="${ROOT}/shared"
 SERVICE=communication-web
 DOMAIN="${DOMAIN:-}"
+# Written into the nginx config as root through sed: hostnames only.
+if [ -n "${DOMAIN}" ] && ! [[ "${DOMAIN}" =~ ^[a-z0-9.-]+$ ]]; then
+  echo "DOMAIN must be a plain lower-case hostname, got: ${DOMAIN}" >&2
+  exit 1
+fi
 DEPLOY_PUBKEY="${DEPLOY_PUBKEY:-}"
 
 echo "==> directories"
