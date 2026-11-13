@@ -6,9 +6,9 @@
 #   sudo systemctl start communication-backup.service
 # The work is in deploy/backup.sh, installed as
 # /usr/local/sbin/communication-backup. Installed by deploy/provision.sh
-# ONLY: remote-deploy.sh and the workflow skip this unit and its timer on
-# purpose (anything the deploy user could stage for root to install would
-# make that user root). See DEPLOYMENT.md section 6.
+# ONLY, like every unit here: deploys install none (anything the deploy user
+# could stage for root to install would make that user root). See
+# DEPLOYMENT.md sections 2 and 6.
 #
 # Runs as `comm-backup`, a system user that exists for this alone, not as
 # `ubuntu` (the app and deploy user) nor as root:
