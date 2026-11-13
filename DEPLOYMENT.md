@@ -535,12 +535,15 @@ install -m 640 "$W/app.db" "$D/app.db"                  # owned by ubuntu
 #    public/uploads -- a link to shared/env would publish the secrets. A link
 #    already in uploads/ would be followed by rsync (as ubuntu: nothing it
 #    could not write anyway, but not where it belongs). If it prints
-#    anything, stop here and look; the database is already in place.
-find "$W/uploads" "$U" ! -type f ! -type d
-#    Only once the find printed nothing. --no-links: no link is copied,
-#    whatever the find missed.
-rsync -a --no-links --ignore-existing "$W/uploads/" "$U/"
-rm -rf "$W"
+#    anything, the merge is skipped: stop there and look (the database is
+#    already in place, $W is kept for inspection). --no-links is a second
+#    lock: no link is copied, whatever the find missed.
+odd="$(find "$W/uploads" "$U" ! -type f ! -type d)"
+if [ -z "$odd" ]; then
+  rsync -a --no-links --ignore-existing "$W/uploads/" "$U/" && rm -rf "$W"
+else
+  printf '%s\n' "$odd"; echo "STOP: not a plain file or folder (above) -- uploads NOT restored"
+fi
 
 # 5. Start again, the backup timer included, and check.
 sudo systemctl start communication-web
