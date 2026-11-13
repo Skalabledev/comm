@@ -232,11 +232,11 @@ echo "    user comm-backup, group skalable-backup"
 sudo install -d -m 700 -o comm-backup -g comm-backup /var/backups/communication
 sudo install -d -m 755 -o root -g root /etc/communication /etc/skalable
 sudo install -d -m 750 -o root -g skalable-backup /etc/skalable/backup-remote
-# find does not follow symlinks (-P, the default), and -type d / -type f skip
-# them: a link in there is left alone, never used to chown what it points to.
-sudo find -P /etc/skalable/backup-remote -mindepth 1 -type d \
+# find does not follow symlinks (-P), and -type d / -type f never match one:
+# a link planted in there is neither chowned nor chmodded through.
+sudo find /etc/skalable/backup-remote -mindepth 1 -type d \
   -exec chown root:skalable-backup {} + -exec chmod 750 {} +
-sudo find -P /etc/skalable/backup-remote -mindepth 1 -type f \
+sudo find /etc/skalable/backup-remote -mindepth 1 -type f \
   -exec chown root:skalable-backup {} + -exec chmod 640 {} +
 echo "    /var/backups/communication (comm-backup 0700), /etc/skalable/backup-remote (root:skalable-backup 0750)"
 
@@ -253,12 +253,18 @@ else
 # Read by systemd (EnvironmentFile): one KEY=value per line, no quotes, no $.
 # Not in git. See the DEPLOYMENT.md backup section of either repository.
 #
+# Only the off-box keys below belong here. BACKUP_KEEP, BACKUP_DIR and
+# BACKUP_REMOTE_SUBDIR are per app: set them in /etc/<app>/backup-env only.
+#
 # EMPTY BACKUP_REMOTE = no off-box copy, and no error.
 # Setting it REQUIRES BACKUP_AGE_RECIPIENT (an age public key, age1...): every
 # copy is encrypted to it, and refused without it. Keep the private key OFF
 # this server.
 # Each app writes into its own folder under it: <BACKUP_REMOTE>/communication/,
 # <BACKUP_REMOTE>/client-manager/.
+# The credentials below can write AND delete in every app's folder: prefer a
+# destination that keeps deleted or overwritten files (bucket versioning or
+# object lock, rrsync -wo -no-del), or one key per app in /etc/<app>/backup-env.
 #
 # rclone: BACKUP_REMOTE=<remote>:<path>, e.g. b2:my-bucket/skalable
 # rsync:  BACKUP_REMOTE=user@host:/path/skalable, BACKUP_TOOL=rsync, and
@@ -291,6 +297,14 @@ BACKUP_KEEP=14
 # BACKUP_REMOTE (and BACKUP_AGE_RECIPIENT, BACKUP_TOOL...) here.
 APPEOF
   echo "    wrote ${APP_ENV}"
+fi
+# Read last, a line here that sets an off-box key to nothing silently
+# overrides the shared file for this app (no copy, or no encryption key).
+masking="$(sudo grep -E '^(BACKUP_REMOTE|BACKUP_AGE_RECIPIENT|BACKUP_TOOL|RCLONE_CONFIG|BACKUP_SSH)=[[:space:]"]*$' "${APP_ENV}" \
+  | grep -v '^[[:space:]]*#' | cut -d= -f1 | sort -u | tr '\n' ' ' || true)"
+if [ -n "${masking}" ]; then
+  echo "    WARNING: ${APP_ENV} sets ${masking}to nothing:"
+  echo "    it overrides ${REMOTE_ENV} for this app. Delete those lines unless intended."
 fi
 # Re-asserted on every run, whoever touched them since.
 sudo chown root:root "${REMOTE_ENV}" "${APP_ENV}"

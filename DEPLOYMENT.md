@@ -146,18 +146,46 @@ and nothing else. The workflow does not ship them to `units/`, and
 `remote-deploy.sh` skips them should they ever be there. A change to any of
 them lands when `provision.sh` is re-run by hand.
 
-**Known issue, tracked separately.** `ubuntu`'s general sudo asks for a
-password; password-free it may only run the commands in
-`/etc/sudoers.d/communication-deploy` (and the CRM's, saas-web's and
-skalable-web's restarts). One of those is `install -m 644 -o root -g root
-/srv/communication/units/<unit> /etc/systemd/system/<unit>` -- and
-`/srv/communication/units` is writable by `ubuntu`. So the deploy user (or
-anything that gets hold of it: the app, the deploy key) can write a unit of
-its choosing, install it as root and start it: it can become root without a
-password. That reaches the whole box, not just this app: the CRM's dumps, the
-nightly archives here, `/etc/skalable/backup-remote`. The backup is built not
-to depend on that and not to widen it; it only gains its full value once that
-rule is gone.
+**Known issue, tracked separately.** What `ubuntu` has, as checked with
+`sudo -n -l` on 13 Nov 2026:
+
+- `(ALL : ALL) ALL`, **with** its password: `ubuntu` is the admin account.
+- **Without** password (`NOPASSWD`):
+  - `systemctl restart client-manager-api.service` and
+    `client-manager-web.service` (`/etc/sudoers.d/client-manager`, the CRM);
+  - `systemctl restart` of `saas-web` and of `skalable-web`;
+  - for this app (`/etc/sudoers.d/communication-deploy`, written by
+    `provision.sh`): `systemctl restart` / `status` of `communication-web`,
+    `systemctl daemon-reload`, `systemctl enable --now` and `restart` of
+    `communication-scheduler.timer` and `communication-metrics.timer`, and
+    `install -m 644 -o root -g root /srv/communication/units/<unit> /etc/systemd/system/<unit>`
+    for its five units (`communication-web.service`,
+    `communication-scheduler.{service,timer}`,
+    `communication-metrics.{service,timer}`).
+
+`/srv/communication/units/` is writable by `ubuntu`. Any shell as `ubuntu`
+-- the app if compromised, the CI deploy key -- can therefore write a unit
+with `User=root` there, install it, run `daemon-reload` and restart it:
+root, without the password. That reaches the whole box, not just this app:
+the CRM's dumps, the nightly archives here, `/etc/skalable/backup-remote`.
+Until it is fixed, treat every key that logs in as `ubuntu` as a root key.
+The backup is built not to depend on that and not to widen it (its units
+are not in that rule); it only gains its full value once the rule is gone.
+
+To check the sudo rules have not grown:
+
+```bash
+sudo -l -U ubuntu      # must list exactly the rules above
+```
+
+`provision.sh` compares HEAD with `origin/main`, but `ubuntu` controls the
+checkout's remote-tracking refs too. Before running it, compare with what
+GitHub has, read from your own machine:
+
+```bash
+git -C ~/comm rev-parse HEAD                                         # on the server
+git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main    # on your machine: same sha
+```
 
 ## 3. TLS ordering
 
@@ -323,12 +351,12 @@ What those two groups give, beyond this app:
   either backup user can use them. Give the destination credentials that
   can only add: an S3/B2 key without delete rights plus object lock or a
   lifecycle rule for retention, or for rsync over ssh a `command="rrsync -wo
-  /srv/backups/skalable"` restriction in the destination's
+  -no-del /srv/backups/skalable"` restriction in the destination's
   `authorized_keys`. A key that can write and delete lets the CRM's backup
   user delete this app's copies, and the other way round.
 
-**Caveat, tracked separately:** today `ubuntu` can become root through the
-unit-install sudoers rule (section 2), so none of the above holds against
+**Caveat, tracked separately:** today `ubuntu` can become root without a
+password through the unit-install sudoers rule (section 2), so none of the above holds against
 `ubuntu` yet. The design does not lean on that, and adds nothing to it.
 
 The database is in SQLite's default rollback-journal mode, which a reader
@@ -366,8 +394,12 @@ two together, so both apps read the same destination and the same group.
 | `BACKUP_DIR`, `BACKUP_DB`, `BACKUP_UPLOADS` | the paths above | for tests; leave alone |
 
 `provision.sh` writes both files with defaults if absent and never overwrites
-them (the shared one may already have been written by the CRM's provision);
-it re-asserts owner and mode on every run.
+them (the shared one may already have been written by the CRM's provision;
+its template is the same, word for word, in both repositories); it
+re-asserts owner and mode on every run, and warns if
+`/etc/communication/backup-env` sets an off-box key (`BACKUP_REMOTE`,
+`BACKUP_AGE_RECIPIENT`, `BACKUP_TOOL`, `RCLONE_CONFIG`, `BACKUP_SSH`) to
+nothing, which would silently override the shared file for this app.
 
 ### Run one now, check
 
@@ -415,7 +447,7 @@ Prefer one that can only add (see "Who can read what").
      that already trusts it, not `ssh-keyscan` on the day). Create
      `<path>` on the destination; rsync creates the `communication/` folder
      in it, not the folders above. Better, make the key add-only there:
-     `command="rrsync -wo <path>",restrict ssh-ed25519 AAAA...` in the
+     `command="rrsync -wo -no-del <path>",restrict ssh-ed25519 AAAA...` in the
      destination's `authorized_keys`, and `BACKUP_REMOTE=backup@host:` (the
      folder then lands at `<path>/communication`).
 3. Set the shared file (`sudo nano /etc/skalable/backup-remote.env`):
