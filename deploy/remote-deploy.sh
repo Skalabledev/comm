@@ -39,16 +39,19 @@ set -a; . "${SHARED}/env"; set +a
 
 # Deploys install no systemd unit and reload nothing: provision.sh installs
 # the units, as root, from a reviewed checkout. The deploy user's only
-# password-free sudo is `systemctl restart|status communication-web`
+# password-free sudo is `systemctl restart communication-web`
 # (/etc/sudoers.d/communication-deploy) -- anything it could stage for root to
 # install would make it root. -n: fail at once rather than wait for a password.
 echo "systemd units: not touched by deploys -- installed by deploy/provision.sh (DEPLOYMENT.md section 2)"
 
 ln -sfn "${RELEASE}" "${REMOTE_ROOT}/current"
 if ! sudo -n systemctl restart "${SERVICE}"; then
-  # Most likely sudo refused (the rule must allow exactly this command
-  # without a password, DEPLOYMENT.md section 2). The running process is the
-  # old release: point current back at it so the two agree.
+  # Either sudo refused (the rule must allow exactly this command without a
+  # password, DEPLOYMENT.md section 2) or systemctl failed. Nothing is known
+  # about what runs now -- the old process, or nothing. Point current back at
+  # the previous release, which a deploy did verify, so that the next start
+  # (Restart=always, a reboot, a manual restart) runs that one and not this
+  # unverified release. The database is already migrated either way.
   echo "could not restart ${SERVICE}" >&2
   if [ -n "${PREVIOUS}" ] && [ -d "${PREVIOUS}" ] && [ "${PREVIOUS}" != "${RELEASE}" ]; then
     ln -sfn "${PREVIOUS}" "${REMOTE_ROOT}/current"

@@ -76,6 +76,61 @@ if [ -n "${mismatch}" ]; then
 fi
 echo "==> installing from ${REPO} at ${head}"
 
+# Everything below that lands as root is read ONCE, here, from the git objects
+# of ${head} -- never from the working tree -- into a directory only root can
+# read (sudo mktemp -d: root, 0700), and installed from there only. The working
+# tree is ubuntu's: a file changed after the checks above, or a committed
+# symlink (deploy/x.service -> /etc/shadow), would otherwise be copied as root.
+# ubuntu also owns .git/objects, so each object read is re-hashed and must
+# match its id: the commit, the trees down to deploy/, and every file. What is
+# installed is then exactly ${head} as GitHub has it, whatever the box did.
+STAGE="$(sudo mktemp -d)"
+trap 'sudo rm -rf -- "${STAGE}"' EXIT
+staging_fail() { echo "refusing to install: $*" >&2; exit 1; }
+# stage_object <type> <id> <file in STAGE>: copies the object, then checks
+# the copy (not a second read) hashes back to <id>.
+stage_object() {
+  git -C "${REPO}" cat-file "$1" "$2" | sudo tee "${STAGE}/$3" >/dev/null
+  [ "$(sudo cat "${STAGE}/$3" | git -C "${REPO}" hash-object -t "$1" --stdin)" = "$2" ] \
+    || staging_fail "git object $2 ($1) does not match its id -- ${REPO}/.git was altered"
+}
+# stage_tree <id> <file in STAGE>: its listing, checked by rebuilding the tree
+# from that listing (git mktree) and comparing ids.
+stage_tree() {
+  git -C "${REPO}" ls-tree "$1" | sudo tee "${STAGE}/$2" >/dev/null
+  [ "$(sudo cat "${STAGE}/$2" | git -C "${REPO}" mktree --missing)" = "$1" ] \
+    || staging_fail "git tree $1 does not match its id -- ${REPO}/.git was altered"
+}
+stage_object commit "${head}" .commit
+root_tree="$(sudo sed -n '1s/^tree \([0-9a-f]\{40,64\}\)$/\1/p' "${STAGE}/.commit")"
+[ -n "${root_tree}" ] || staging_fail "cannot read the tree of ${head}"
+stage_tree "${root_tree}" .tree-root
+deploy_tree="$(sudo awk -F '\t' '$2 == "deploy" { split($1, a, " "); if (a[1] == "040000" && a[2] == "tree") print a[3] }' "${STAGE}/.tree-root")"
+[ -n "${deploy_tree}" ] || staging_fail "no deploy/ directory in ${head}"
+stage_tree "${deploy_tree}" .tree-deploy
+# stage_file <name in deploy/> <git mode>: a regular file of exactly that
+# mode (100644, or 100755) -- a symlink (120000) or a submodule is refused.
+stage_file() {
+  local entry
+  entry="$(sudo awk -F '\t' -v n="$1" '$2 == n { print $1 }' "${STAGE}/.tree-deploy")"
+  [ -n "${entry}" ] || staging_fail "deploy/$1 is not in ${head}"
+  # mode, type, id: split on purpose.
+  # shellcheck disable=SC2086
+  set -- "$1" "$2" ${entry}
+  [ "$4" = blob ] || staging_fail "deploy/$1 is a $4, not a file"
+  [ "$3" = "$2" ] || staging_fail "deploy/$1 has mode $3 in git, expected $2 (a symlink is 120000)"
+  stage_object blob "$5" "$1"
+}
+for name in communication-web.service \
+            communication-scheduler.service communication-scheduler.timer \
+            communication-metrics.service communication-metrics.timer \
+            communication-backup.service communication-backup.timer \
+            nginx-communication.conf; do
+  stage_file "${name}" 100644
+done
+stage_file backup.sh 100755
+echo "    staged from git objects of ${head} into ${STAGE} (root 0700)"
+
 ROOT=/srv/communication
 SHARED="${ROOT}/shared"
 SERVICE=communication-web
@@ -174,14 +229,14 @@ fi
 
 # install_unit <file in deploy/> -- installs it into /etc/systemd/system as
 # root 0644 if it differs from what is there, and records it in
-# changed_units. Straight from the checkout verified above.
+# changed_units. From ${STAGE} only (see above).
 changed_units=""
 install_unit() {
   local name="$1"
-  if cmp -s "${REPO}/deploy/${name}" "/etc/systemd/system/${name}"; then
+  if sudo cmp -s "${STAGE}/${name}" "/etc/systemd/system/${name}"; then
     echo "    ${name} unchanged"
   else
-    sudo install -m 644 -o root -g root "${REPO}/deploy/${name}" "/etc/systemd/system/${name}"
+    sudo install -m 644 -o root -g root "${STAGE}/${name}" "/etc/systemd/system/${name}"
     echo "    ${name} installed"
     changed_units="${changed_units} ${name}"
   fi
@@ -193,19 +248,17 @@ unit_changed() {
 
 echo "==> sudoers for the deploy"
 # remote-deploy.sh's only privileged step is restarting the web service over
-# SSH; that one command (and its status) is all the deploy user gets without a
-# password -- ubuntu's general sudo asks for one. Units are installed by this
+# SSH; that one command is all the deploy user gets without a password -- ubuntu's general sudo asks for one. Units are installed by this
 # script alone: a rule letting the deploy install a unit staged where ubuntu
 # can write would let any ubuntu key put a User=root unit in place, that is,
 # become root. Must match remote-deploy.sh's invocation byte for byte
 # (`sudo -n systemctl restart communication-web`, systemctl resolved through
 # secure_path to /usr/bin/systemctl).
 SUDOERS=/etc/sudoers.d/communication-deploy
-# Built root-owned (0600, in a sticky /tmp): ubuntu cannot swap its content
-# between the check below and the install.
-sudoers_tmp="$(sudo mktemp)"
-trap 'sudo rm -f "${sudoers_tmp}"' EXIT
-printf '%s\n' "ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}, /usr/bin/systemctl status ${SERVICE}" \
+# Built in ${STAGE} (root 0700): ubuntu cannot swap its content between the
+# check below and the install.
+sudoers_tmp="${STAGE}/sudoers"
+printf '%s\n' "ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}" \
   | sudo tee "${sudoers_tmp}" >/dev/null
 # Validate BEFORE it lands in sudoers.d: a file with a syntax error there is
 # ignored with a warning on every sudo, or worse, and would sit until noticed.
@@ -226,8 +279,6 @@ else
   sudo install -m 440 -o root -g root "${sudoers_tmp}" "${SUDOERS}"
   echo "    ${SUDOERS} installed"
 fi
-sudo rm -f "${sudoers_tmp}"
-trap - EXIT
 sudo visudo -c -q
 
 echo "==> systemd units"
@@ -371,7 +422,7 @@ fi
 sudo chown root:root "${REMOTE_ENV}" "${APP_ENV}"
 sudo chmod 600 "${REMOTE_ENV}" "${APP_ENV}"
 
-sudo install -m 755 -o root -g root "${REPO}/deploy/backup.sh" /usr/local/sbin/communication-backup
+sudo install -m 755 -o root -g root "${STAGE}/backup.sh" /usr/local/sbin/communication-backup
 install_unit communication-backup.service
 install_unit communication-backup.timer
 sudo systemctl daemon-reload
@@ -396,7 +447,7 @@ if [ -z "${DOMAIN}" ]; then
 elif ! sudo test -d "/etc/letsencrypt/live/${DOMAIN}"; then
   echo "    no certificate for ${DOMAIN} yet, skipping -- see DEPLOYMENT.md, 'TLS ordering'"
 else
-  sed "s/comm\.skalable\.fr/${DOMAIN}/g" "$(dirname "$0")/nginx-communication.conf" \
+  sudo cat "${STAGE}/nginx-communication.conf" | sed "s/comm\.skalable\.fr/${DOMAIN}/g" \
     | sudo tee /etc/nginx/sites-available/communication >/dev/null
   sudo ln -sfn /etc/nginx/sites-available/communication /etc/nginx/sites-enabled/
   sudo nginx -t && sudo systemctl reload nginx
