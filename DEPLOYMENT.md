@@ -33,8 +33,6 @@ Layout under `/srv/communication`:
 
 ```
 bin/remote-deploy.sh      installed by the workflow on every deploy
-units/                    the systemd units from deploy/, shipped on every deploy;
-                          remote-deploy.sh installs the ones that changed
 current -> releases/<sha>
 releases/<sha>/           server.js, .next/, node_modules/, public/
 migrator/                 prisma CLI + prisma/ + prisma.config.ts, for migrate deploy
@@ -145,53 +143,9 @@ DEPLOY_PUBKEY="$(cat ~/.ssh/communication_deploy.pub)" \
 
 It creates the directory tree, writes `shared/env` with `CHANGE_ME`
 placeholders (and leaves an existing one alone), installs the deploy key, a
-sudoers rule limited to what `remote-deploy.sh` runs (restart the service,
-install a unit, reload, enable the timers), the systemd units, the nightly
-backup (section 6), and -- once the certificate exists -- the nginx site.
-
-After that first install the units are owned by deploys, not by
-`provision.sh`: the workflow ships `deploy/*.service` and `deploy/*.timer` to
-`units/`, and `remote-deploy.sh` installs whichever differ from
-`/etc/systemd/system`, reloads, enables both timers and restarts a changed
-one. Editing a unit is therefore a normal commit to `main`.
-
-The exception is the nightly backup: `communication-backup.service`,
-`communication-backup.timer` and `backup.sh` are installed by `provision.sh`
-and nothing else. The workflow does not ship them to `units/`, and
-`remote-deploy.sh` skips them should they ever be there. A change to any of
-them lands when `provision.sh` is re-run by hand.
-
-**Known issue, tracked separately.** What `ubuntu` has, as checked with
-`sudo -n -l` on 13 Nov 2026:
-
-- `(ALL : ALL) ALL`, **with** its password: `ubuntu` is the admin account.
-- **Without** password (`NOPASSWD`):
-  - `systemctl restart client-manager-api.service` and
-    `client-manager-web.service` (`/etc/sudoers.d/client-manager`, the CRM);
-  - `systemctl restart` of `saas-web` and of `skalable-web`;
-  - for this app (`/etc/sudoers.d/communication-deploy`, written by
-    `provision.sh`): `systemctl restart` / `status` of `communication-web`,
-    `systemctl daemon-reload`, `systemctl enable --now` and `restart` of
-    `communication-scheduler.timer` and `communication-metrics.timer`, and
-    `install -m 644 -o root -g root /srv/communication/units/<unit> /etc/systemd/system/<unit>`
-    for its five units (`communication-web.service`,
-    `communication-scheduler.{service,timer}`,
-    `communication-metrics.{service,timer}`).
-
-`/srv/communication/units/` is writable by `ubuntu`. Any shell as `ubuntu`
--- the app if compromised, the CI deploy key -- can therefore write a unit
-with `User=root` there, install it, run `daemon-reload` and restart it:
-root, without the password. That reaches the whole box, not just this app:
-the CRM's dumps, the nightly archives here, `/etc/skalable/backup-remote`.
-Until it is fixed, treat every key that logs in as `ubuntu` as a root key.
-The backup is built not to depend on that and not to widen it (its units
-are not in that rule); it only gains its full value once the rule is gone.
-
-To check the sudo rules have not grown:
-
-```bash
-sudo -l -U ubuntu      # must list exactly the rules above
-```
+sudoers rule limited to what `remote-deploy.sh` runs (restart the web
+service, and its status), every systemd unit, the nightly backup (section 6),
+and -- once the certificate exists -- the nginx site.
 
 `provision.sh` compares HEAD with `origin/main`, but `ubuntu` controls the
 checkout's remote-tracking refs too. Before running it, compare with what
@@ -201,6 +155,109 @@ GitHub has, read from your own machine:
 git -C ~/comm rev-parse HEAD                                         # on the server
 git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main    # on your machine: same sha
 ```
+
+### Systemd units and sudo
+
+**Deploys install no unit.** `provision.sh` installs all of them
+(`communication-web.service`, `communication-scheduler.{service,timer}`,
+`communication-metrics.{service,timer}`, `communication-backup.{service,timer}`)
+as root 0644 from the verified checkout, reloads systemd, enables the timers,
+restarts a timer whose unit changed, and restarts `communication-web` only if
+its unit changed and it is running. Changing a unit is therefore a commit to
+`main` **and then a re-run of `provision.sh`** by hand; a deploy alone leaves
+the installed unit as it was. Each run prints which units it installed and
+which were unchanged.
+
+`remote-deploy.sh` does one privileged thing: `sudo -n systemctl restart
+communication-web` (after the swap, and again on rollback). If sudo refuses
+it, the deploy fails and points `current` back at the release still running.
+The sudoers rule `provision.sh` writes to
+`/etc/sudoers.d/communication-deploy` is exactly that, nothing else:
+
+```
+ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart communication-web, /usr/bin/systemctl status communication-web
+```
+
+`provision.sh` validates it with `visudo -c` before installing it; if the
+file on the box differs, it prints the diff, saves the old file to
+`/root/communication-deploy.bak.<UTC stamp>` (root 0440, outside
+`sudoers.d`, so it is never live), installs the new one 0440 and checks the
+whole configuration again with `visudo -c`. A second run changes nothing.
+
+Expected `sudo -l -U ubuntu` once this is provisioned (the other apps' rules
+as checked on 13 Nov 2026; `Defaults` lines omitted):
+
+```
+User ubuntu may run the following commands on <host>:
+    (ALL : ALL) ALL
+    (root) NOPASSWD: /usr/bin/systemctl restart client-manager-api.service, /usr/bin/systemctl restart client-manager-web.service
+    (root) NOPASSWD: /usr/bin/systemctl restart communication-web, /usr/bin/systemctl status communication-web
+    (root) NOPASSWD: /usr/bin/systemctl restart saas-web, /usr/bin/systemctl status saas-web
+    (root) NOPASSWD: /usr/bin/systemctl restart skalable-web, /usr/bin/systemctl status skalable-web
+```
+
+The order and exact spelling of the other apps' lines follow their own
+files in `/etc/sudoers.d`; what matters is that **nothing NOPASSWD names
+`install`, `daemon-reload`, `enable` or a timer**, and that
+`/srv/communication/units/` no longer exists. Check with:
+
+```bash
+sudo -l -U ubuntu                          # compare with the list above
+sudo cat /etc/sudoers.d/communication-deploy
+ls -ld /srv/communication/units            # "No such file or directory"
+```
+
+**What remains.** Before this change any shell as `ubuntu` (the app if
+compromised, the CI deploy key) could stage a `User=root` unit in
+`/srv/communication/units/`, install it with the password-free `install`
+rule, `daemon-reload` and restart it: root without the password. That path
+is closed once the new rule is in place. `ubuntu` is still the **admin
+account**, `(ALL : ALL) ALL` with its password: a shell as `ubuntu` cannot use
+it directly, but it can wait for the admin -- alias `sudo` in `~/.bashrc`,
+put a fake `sudo` first on `PATH`, plant something in a checkout the admin
+then runs with sudo (including `~/comm` before a `provision.sh` run, hence
+the checks above) -- and capture the password or the root shell. Treat a
+compromise of `ubuntu` as serious still; the next step is a dedicated
+`deploy` user, without a password sudo, for CI keys, separate from the admin.
+
+### Switching an existing box over
+
+The new deploy needs a subset of the old rule (only `systemctl restart
+communication-web`), so the order is:
+
+1. **Merge to `main` first.** The deploy that follows no longer ships units
+   or calls `install`/`daemon-reload`/`enable`; it works with the old rule
+   still in place. (The other way round, an old deploy would fail on the
+   missing `install` rule.)
+2. **Then replace the rule**, with `provision.sh` (above, "each time") or by
+   hand (below). Keep a **second SSH session open with `sudo -s`** during the
+   change: if sudo breaks, that root shell is how you put the backup back.
+3. **Then remove the staging directory** (`provision.sh` does it as well):
+   `sudo rm -rf /srv/communication/units`.
+
+By hand, the same as `provision.sh` does:
+
+```bash
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+sudo cp -p /etc/sudoers.d/communication-deploy /root/communication-deploy.bak.$stamp
+sudo visudo -c                                     # must be OK before touching anything
+printf '%s\n' 'ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart communication-web, /usr/bin/systemctl status communication-web' \
+  | sudo tee /root/communication-deploy.new >/dev/null
+sudo visudo -c -f /root/communication-deploy.new   # must say "parsed OK"
+sudo install -m 440 -o root -g root /root/communication-deploy.new /etc/sudoers.d/communication-deploy
+sudo visudo -c && sudo -n -l -U ubuntu             # OK, and the list above
+sudo rm -f /root/communication-deploy.new
+sudo rm -rf /srv/communication/units
+```
+
+Rollback (from the second session's root shell if sudo no longer works):
+
+```bash
+sudo install -m 440 -o root -g root /root/communication-deploy.bak.<stamp> /etc/sudoers.d/communication-deploy && sudo visudo -c
+```
+
+The backup restores the old rule, root path included: use it only to get
+sudo working again, then fix forward.
 
 ## 3. TLS ordering
 
@@ -370,9 +427,13 @@ What those two groups give, beyond this app:
   `authorized_keys`. A key that can write and delete lets the CRM's backup
   user delete this app's copies, and the other way round.
 
-**Caveat, tracked separately:** today `ubuntu` can become root without a
-password through the unit-install sudoers rule (section 2), so none of the above holds against
-`ubuntu` yet. The design does not lean on that, and adds nothing to it.
+**Caveat:** until the narrowed sudoers rule of section 2 ("Systemd units
+and sudo") is provisioned, `ubuntu` can become root without a password
+through the old unit-install rule, and none of the above holds against it.
+After that, `ubuntu` keeps its password sudo as the admin account (section
+2, "What remains"), so the above holds against a shell as `ubuntu` that does
+not get that password. The design does not lean on either, and adds nothing
+to them.
 
 The database is in SQLite's default rollback-journal mode, which a reader
 without write access handles fine. Should it ever be switched to WAL, the

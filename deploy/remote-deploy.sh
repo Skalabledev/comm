@@ -37,44 +37,24 @@ fi
 set -a; . "${SHARED}/env"; set +a
 ( cd "${REMOTE_ROOT}/migrator" && node node_modules/prisma/build/index.js migrate deploy )
 
-# The systemd units ship with every deploy (see the workflow); install the
-# ones that differ from what is in /etc, so a new or changed timer lands with
-# the code that needs it. Done before the swap: the restart below then starts
-# the web service on its current unit. Nothing in provision.sh needs re-running
-# for a unit change -- provision.sh is only the first-time install.
-UNITS="${REMOTE_ROOT}/units"
-TIMERS="communication-scheduler.timer communication-metrics.timer"
-reload=""
-bounce=""
-for unit in "${UNITS}"/*.service "${UNITS}"/*.timer; do
-  [ -f "${unit}" ] || continue
-  name="$(basename "${unit}")"
-  # The nightly backup is installed by provision.sh only, by hand, never by a
-  # deploy: it runs outside ubuntu's reach, and a deploy installing it would
-  # hand ubuntu that reach. The workflow does not ship it; this is the second
-  # lock, should a copy ever land in units/ anyway.
-  case "${name}" in communication-backup.*) continue ;; esac
-  if ! cmp -s "${unit}" "/etc/systemd/system/${name}"; then
-    echo "installing ${name}"
-    sudo install -m 644 -o root -g root "${unit}" "/etc/systemd/system/${name}"
-    reload=1
-    case "${name}" in *.timer) bounce="${bounce} ${name}" ;; esac
-  fi
-done
-if [ -n "${reload}" ]; then
-  sudo systemctl daemon-reload
-fi
-# Idempotent, and what turns a freshly shipped timer on. A changed timer is
-# restarted as well, since enable --now leaves a running one on its old
-# schedule.
-# shellcheck disable=SC2086
-sudo systemctl enable --now ${TIMERS}
-for name in ${bounce}; do
-  sudo systemctl restart "${name}"
-done
+# Deploys install no systemd unit and reload nothing: provision.sh installs
+# the units, as root, from a reviewed checkout. The deploy user's only
+# password-free sudo is `systemctl restart|status communication-web`
+# (/etc/sudoers.d/communication-deploy) -- anything it could stage for root to
+# install would make it root. -n: fail at once rather than wait for a password.
+echo "systemd units: not touched by deploys -- installed by deploy/provision.sh (DEPLOYMENT.md section 2)"
 
 ln -sfn "${RELEASE}" "${REMOTE_ROOT}/current"
-sudo systemctl restart "${SERVICE}"
+if ! sudo -n systemctl restart "${SERVICE}"; then
+  # Most likely sudo refused (the rule must allow exactly this command
+  # without a password, DEPLOYMENT.md section 2). The running process is the
+  # old release: point current back at it so the two agree.
+  echo "could not restart ${SERVICE}" >&2
+  if [ -n "${PREVIOUS}" ] && [ -d "${PREVIOUS}" ] && [ "${PREVIOUS}" != "${RELEASE}" ]; then
+    ln -sfn "${PREVIOUS}" "${REMOTE_ROOT}/current"
+  fi
+  exit 1
+fi
 
 # Hit /login rather than /: it is the one route the proxy lets through, and a
 # 200 there proves the app rendered a page. "/" only ever 307s to /login now,
@@ -92,7 +72,7 @@ if [ -z "$ok" ]; then
   if [ -n "${PREVIOUS}" ] && [ -d "${PREVIOUS}" ] && [ "${PREVIOUS}" != "${RELEASE}" ]; then
     echo "rolling back to ${PREVIOUS}" >&2
     ln -sfn "${PREVIOUS}" "${REMOTE_ROOT}/current"
-    sudo systemctl restart "${SERVICE}"
+    sudo -n systemctl restart "${SERVICE}"
   fi
   exit 1
 fi

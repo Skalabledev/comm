@@ -8,10 +8,11 @@
 # Idempotent: safe to re-run. Does NOT touch skalable-web.service,
 # saas-web.service, client-manager-*.service, or their nginx sites.
 #
-# It is also the ONLY thing that installs or updates the nightly backup
-# (backup.sh, communication-backup.service/.timer, /etc/communication,
-# /etc/skalable, /var/backups/communication): re-run it after a change to any
-# of those. See DEPLOYMENT.md section 6.
+# It is also the ONLY thing that installs or updates the systemd units (web,
+# scheduler, metrics, backup), the sudoers rule and the nightly backup
+# (backup.sh, /etc/communication, /etc/skalable, /var/backups/communication):
+# deploys install none of them. Re-run it after a change to any of those.
+# See DEPLOYMENT.md sections 2 and 6.
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -84,9 +85,15 @@ DEPLOY_PUBKEY="${DEPLOY_PUBKEY:-}"
 echo "==> directories"
 sudo mkdir -p "${ROOT}"
 sudo chown ubuntu:ubuntu "${ROOT}"
-mkdir -p "${ROOT}/releases" "${ROOT}/bin" "${ROOT}/migrator" "${ROOT}/units" \
+mkdir -p "${ROOT}/releases" "${ROOT}/bin" "${ROOT}/migrator" \
          "${SHARED}" "${SHARED}/data" "${SHARED}/uploads" "${SHARED}/backups"
 chmod 750 "${SHARED}/data" "${SHARED}/backups"
+# Where deploys used to stage units for a password-free root install. Nothing
+# reads it any more; the sudoers rule below no longer names it.
+if [ -e "${ROOT}/units" ] || [ -L "${ROOT}/units" ]; then
+  rm -rf "${ROOT}/units"
+  echo "    removed ${ROOT}/units (units are no longer staged by deploys)"
+fi
 
 echo "==> sqlite3 (remote-deploy.sh and the nightly backup snapshot the database with it)"
 command -v sqlite3 >/dev/null || sudo apt-get install -y sqlite3
@@ -165,52 +172,101 @@ else
   echo "    DEPLOY_PUBKEY not set, skipping"
 fi
 
+# install_unit <file in deploy/> -- installs it into /etc/systemd/system as
+# root 0644 if it differs from what is there, and records it in
+# changed_units. Straight from the checkout verified above.
+changed_units=""
+install_unit() {
+  local name="$1"
+  if cmp -s "${REPO}/deploy/${name}" "/etc/systemd/system/${name}"; then
+    echo "    ${name} unchanged"
+  else
+    sudo install -m 644 -o root -g root "${REPO}/deploy/${name}" "/etc/systemd/system/${name}"
+    echo "    ${name} installed"
+    changed_units="${changed_units} ${name}"
+  fi
+}
+unit_changed() {
+  case " ${changed_units} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
 echo "==> sudoers for the deploy"
-# remote-deploy.sh restarts the service over SSH, and installs any systemd
-# unit that changed in the release (from ${ROOT}/units, shipped by the
-# workflow). Grant exactly those commands password-free; ubuntu's general
-# sudo asks for a password. Known issue, tracked separately: ${ROOT}/units is
-# writable by ubuntu, so the install rule below lets ubuntu put any unit it
-# likes in /etc/systemd/system without a password -- that is, become root.
-# Every argument is spelled out: sudo
-# 1.9.10+ rejects wildcards in command arguments, so the units are listed one
-# by one and must match remote-deploy.sh's invocations byte for byte.
-UNITS="communication-web.service communication-scheduler.service communication-scheduler.timer communication-metrics.service communication-metrics.timer"
-install_rules=""
-for unit in ${UNITS}; do
-  install_rules="${install_rules}, /usr/bin/install -m 644 -o root -g root ${ROOT}/units/${unit} /etc/systemd/system/${unit}"
-done
-sudoers_tmp="$(mktemp)"
-cat > "${sudoers_tmp}" <<SUDOEOF
-ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}, /usr/bin/systemctl status ${SERVICE}
-ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl daemon-reload, /usr/bin/systemctl enable --now communication-scheduler.timer communication-metrics.timer, /usr/bin/systemctl restart communication-scheduler.timer, /usr/bin/systemctl restart communication-metrics.timer
-ubuntu ALL=(root) NOPASSWD: ${install_rules#, }
-SUDOEOF
+# remote-deploy.sh's only privileged step is restarting the web service over
+# SSH; that one command (and its status) is all the deploy user gets without a
+# password -- ubuntu's general sudo asks for one. Units are installed by this
+# script alone: a rule letting the deploy install a unit staged where ubuntu
+# can write would let any ubuntu key put a User=root unit in place, that is,
+# become root. Must match remote-deploy.sh's invocation byte for byte
+# (`sudo -n systemctl restart communication-web`, systemctl resolved through
+# secure_path to /usr/bin/systemctl).
+SUDOERS=/etc/sudoers.d/communication-deploy
+# Built root-owned (0600, in a sticky /tmp): ubuntu cannot swap its content
+# between the check below and the install.
+sudoers_tmp="$(sudo mktemp)"
+trap 'sudo rm -f "${sudoers_tmp}"' EXIT
+printf '%s\n' "ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}, /usr/bin/systemctl status ${SERVICE}" \
+  | sudo tee "${sudoers_tmp}" >/dev/null
 # Validate BEFORE it lands in sudoers.d: a file with a syntax error there is
 # ignored with a warning on every sudo, or worse, and would sit until noticed.
 sudo visudo -c -q -f "${sudoers_tmp}"
-sudo install -m 440 -o root -g root "${sudoers_tmp}" /etc/sudoers.d/communication-deploy
-rm -f "${sudoers_tmp}"
+if sudo test -f "${SUDOERS}" && sudo cmp -s "${sudoers_tmp}" "${SUDOERS}"; then
+  echo "    ${SUDOERS} unchanged"
+else
+  if sudo test -e "${SUDOERS}"; then
+    echo "    ${SUDOERS} differs from the expected rule:"
+    # diff exits 1 for "different", which is expected here; 2 is an error.
+    { sudo diff -u "${SUDOERS}" "${sudoers_tmp}" || [ $? -eq 1 ]; } | sed 's/^/      /'
+    # Outside sudoers.d: sudo reads every file in there whose name has no dot
+    # or ~, and a backup must never be live.
+    backup="/root/communication-deploy.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    sudo install -m 440 -o root -g root "${SUDOERS}" "${backup}"
+    echo "    previous rule saved to ${backup}"
+  fi
+  sudo install -m 440 -o root -g root "${sudoers_tmp}" "${SUDOERS}"
+  echo "    ${SUDOERS} installed"
+fi
+sudo rm -f "${sudoers_tmp}"
+trap - EXIT
 sudo visudo -c -q
 
 echo "==> systemd units"
-sudo cp "$(dirname "$0")/communication-web.service" "/etc/systemd/system/${SERVICE}.service"
-sudo cp "$(dirname "$0")/communication-scheduler.service" /etc/systemd/system/
-sudo cp "$(dirname "$0")/communication-scheduler.timer" /etc/systemd/system/
-sudo cp "$(dirname "$0")/communication-metrics.service" /etc/systemd/system/
-sudo cp "$(dirname "$0")/communication-metrics.timer" /etc/systemd/system/
+for name in communication-web.service \
+            communication-scheduler.service communication-scheduler.timer \
+            communication-metrics.service communication-metrics.timer; do
+  install_unit "${name}"
+done
 sudo systemctl daemon-reload
+# Enabled, not started: before the first release there is nothing to run.
 sudo systemctl enable "${SERVICE}"
 # The timers only fire once the web service is up; enabling them before the
 # first release exists is harmless (the unit fails, the next tick retries).
-sudo systemctl enable --now communication-scheduler.timer
-sudo systemctl enable --now communication-metrics.timer
+sudo systemctl enable --now communication-scheduler.timer communication-metrics.timer
+# enable --now leaves a running timer on its old schedule: restart a changed
+# one. A changed .service of a timer needs nothing more -- the next tick runs
+# the reloaded unit (restarting it would fire a run now).
+for name in communication-scheduler.timer communication-metrics.timer; do
+  if unit_changed "${name}"; then
+    sudo systemctl restart "${name}"
+    echo "    restarted ${name}"
+  fi
+done
+# The web service runs on its old unit until restarted; do it only if the
+# unit changed and the service is running (a stopped one is started by the
+# next deploy).
+if unit_changed "${SERVICE}.service"; then
+  if sudo systemctl is-active --quiet "${SERVICE}"; then
+    sudo systemctl restart "${SERVICE}"
+    echo "    restarted ${SERVICE} (unit changed)"
+  else
+    echo "    ${SERVICE} not running -- new unit used on its next start"
+  fi
+fi
 
 echo "==> nightly backup"
-# Installed here and ONLY here: remote-deploy.sh and the workflow skip
-# communication-backup.* on purpose, because anything the deploy user could
-# stage for root to install would make that user root. A change to the unit,
-# the timer or backup.sh lands when this script is re-run by hand.
+# Installed here and ONLY here, like every unit: anything the deploy user
+# could stage for root to install would make that user root. A change to the
+# unit, the timer or backup.sh lands when this script is re-run by hand.
 #
 # Nothing below lives where ubuntu (the app and deploy user) can write:
 #   comm-backup                   system user the backup runs as; no login,
@@ -316,12 +372,15 @@ sudo chown root:root "${REMOTE_ENV}" "${APP_ENV}"
 sudo chmod 600 "${REMOTE_ENV}" "${APP_ENV}"
 
 sudo install -m 755 -o root -g root "${REPO}/deploy/backup.sh" /usr/local/sbin/communication-backup
-sudo install -m 644 -o root -g root "${REPO}/deploy/communication-backup.service" /etc/systemd/system/
-sudo install -m 644 -o root -g root "${REPO}/deploy/communication-backup.timer" /etc/systemd/system/
+install_unit communication-backup.service
+install_unit communication-backup.timer
 sudo systemctl daemon-reload
-# Restarted as well, so a changed schedule takes effect on a re-run.
 sudo systemctl enable --now communication-backup.timer
-sudo systemctl restart communication-backup.timer
+# Restarted when changed, so a new schedule takes effect on a re-run.
+if unit_changed communication-backup.timer; then
+  sudo systemctl restart communication-backup.timer
+  echo "    restarted communication-backup.timer"
+fi
 echo "    backup timer enabled -- next run: $(sudo systemctl show -p NextElapseUSecRealtime --value communication-backup.timer)"
 
 echo "==> nginx site"
