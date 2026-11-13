@@ -217,6 +217,7 @@ short version:
 | Config | `/srv/communication/shared/env` |
 | Database | `/srv/communication/shared/data/app.db` (SQLite), snapshotted before every migration into `shared/backups` |
 | Uploads | `/srv/communication/shared/uploads`, symlinked as `public/uploads` in each release |
+| Backups | nightly archive of the database + uploads in `/var/backups/communication`, optional encrypted off-box copy (DEPLOYMENT.md section 6) |
 
 The build runs on GitHub's runners because the VPS has node but no npm --
 and it must run on the **same Node major as the VPS (22)**: `better-sqlite3`

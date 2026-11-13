@@ -143,7 +143,10 @@ jobs:
           # The systemd units travel with the code: remote-deploy.sh installs
           # any that changed, so a new timer lands with the release that
           # needs it instead of waiting for someone to re-run provision.sh.
+          # Except the nightly backup's: provision.sh alone installs those
+          # (DEPLOYMENT.md section 6), so they never reach the box this way.
           rsync -az --delete --rsh="$SSH" \
+            --exclude='communication-backup.*' \
             --include='*.service' --include='*.timer' --exclude='*' \
             deploy/ "${VPS_USER}@${VPS_HOST}:${REMOTE_ROOT}/units/"
 

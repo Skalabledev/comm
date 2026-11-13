@@ -1,0 +1,20 @@
+# /etc/systemd/system/communication-backup.timer
+#
+# Runs communication-backup.service once a night. Installed by
+# deploy/provision.sh only (see the service for why).
+
+[Unit]
+Description=Nightly Communication backup
+
+[Timer]
+# Server local time, in the quiet hours, half an hour after the CRM's
+# (client-manager-backup.timer, 03:15 + up to 15 min) so the two never read
+# the disk at the same time. The jitter keeps it off the exact minute.
+OnCalendar=*-*-* 03:45:00
+RandomizedDelaySec=15min
+# Catch up after a reboot or downtime that spanned 03:45, rather than skipping
+# a night.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

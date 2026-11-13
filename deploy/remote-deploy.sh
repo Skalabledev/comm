@@ -28,6 +28,8 @@ if [ -f "${SHARED}/data/app.db" ]; then
   mkdir -p "${SHARED}/backups"
   rm -f "${SHARED}/backups/pre-${SHA}.db"
   sqlite3 "${SHARED}/data/app.db" "VACUUM INTO '${SHARED}/backups/pre-${SHA}.db'"
+  # Whole-database copies: for ubuntu's eyes only, whatever the umask.
+  chmod 600 "${SHARED}/backups"/pre-*.db
   ls -1t "${SHARED}/backups"/pre-*.db 2>/dev/null | tail -n +11 | xargs -r rm --
 fi
 
@@ -47,6 +49,11 @@ bounce=""
 for unit in "${UNITS}"/*.service "${UNITS}"/*.timer; do
   [ -f "${unit}" ] || continue
   name="$(basename "${unit}")"
+  # The nightly backup is installed by provision.sh only, by hand, never by a
+  # deploy: it runs outside ubuntu's reach, and a deploy installing it would
+  # hand ubuntu that reach. The workflow does not ship it; this is the second
+  # lock, should a copy ever land in units/ anyway.
+  case "${name}" in communication-backup.*) continue ;; esac
   if ! cmp -s "${unit}" "/etc/systemd/system/${name}"; then
     echo "installing ${name}"
     sudo install -m 644 -o root -g root "${unit}" "/etc/systemd/system/${name}"
