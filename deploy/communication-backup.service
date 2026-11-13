@@ -1,0 +1,84 @@
+# /etc/systemd/system/communication-backup.service
+#
+# One backup of the Communication app (SQLite database + uploads) into
+# /var/backups/communication. Fired by communication-backup.timer once a
+# night; run one now with
+#   sudo systemctl start communication-backup.service
+# The work is in deploy/backup.sh, installed as
+# /usr/local/sbin/communication-backup. Installed by deploy/provision.sh
+# ONLY: remote-deploy.sh and the workflow skip this unit and its timer on
+# purpose (anything the deploy user could stage for root to install would
+# make that user root). See DEPLOYMENT.md section 6.
+#
+# Runs as `comm-backup`, a system user that exists for this alone, not as
+# `ubuntu` (the app and deploy user) nor as root:
+#   - the archives must be out of ubuntu's reach, so they cannot be read or
+#     rewritten by a compromised app or deploy;
+#   - root is not needed: the database and uploads are readable through the
+#     `ubuntu` group, given to this unit only (SupplementaryGroups below,
+#     not /etc/group), and the off-box credentials through `skalable-backup`.
+#     A crafted app.db or a planted symlink in uploads -- both under ubuntu's
+#     control -- are then read by a user who can read nothing else of note
+#     and write nowhere but the backup directory.
+
+[Unit]
+Description=Communication backup (SQLite + uploads)
+# Ordering only, and weak: time-sync.target waits for an actual NTP sync only
+# if systemd-time-wait-sync.service is enabled, which Ubuntu does not do by
+# default. A wrong clock at boot is handled by the script instead: it never
+# deletes the archive it just wrote (see "retention" in backup.sh).
+After=time-sync.target
+
+[Service]
+Type=oneshot
+User=comm-backup
+Group=comm-backup
+# ubuntu: read shared/data (0750) and app.db, and the uploads.
+# skalable-backup: read /etc/skalable/backup-remote/ (rclone.conf, ssh key).
+SupplementaryGroups=ubuntu skalable-backup
+UMask=0077
+
+# Optional and not in git; missing is fine (the leading "-"): every setting
+# has a default and no off-box copy is made. Both are root-owned 0600 and read
+# by systemd itself, before it drops to comm-backup. The second overrides the
+# first: shared off-box settings first, this app's own last.
+EnvironmentFile=-/etc/skalable/backup-remote.env
+EnvironmentFile=-/etc/communication/backup-env
+
+ExecStart=/usr/local/sbin/communication-backup
+
+# Stay out of the way of the live service while archiving.
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=1h
+
+# --- hardening ---
+# The only place it writes. /srv (the live data) and /etc (the settings and
+# the off-box credentials) are read-only to it.
+ReadWritePaths=/var/backups/communication
+# The app's secrets are none of the backup's business, whatever their mode.
+InaccessiblePaths=-/srv/communication/shared/env
+# rclone wants a cache directory and ssh a home; the private /tmp is the
+# writable one (comm-backup's home is /nonexistent).
+Environment=XDG_CACHE_HOME=/tmp HOME=/tmp
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# Nothing local needs a socket; INET only matters for the off-box copy.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

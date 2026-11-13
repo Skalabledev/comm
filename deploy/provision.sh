@@ -1,11 +1,79 @@
 #!/usr/bin/env bash
-# One-time VPS setup for the Communication app. Run ON THE VPS as `ubuntu`.
+# One-time VPS setup for the Communication app. Run ON THE VPS as `ubuntu`,
+# from a clean checkout of this repository at origin/main, cloned with a
+# read-only key of the box's own (DEPLOYMENT.md section 2, "On the box"):
 #
-#   DOMAIN=comm.skalable.fr DEPLOY_PUBKEY="ssh-ed25519 AAAA... deploy" bash provision.sh
+#   cd ~/comm && git pull --ff-only && DOMAIN=comm.skalable.fr DEPLOY_PUBKEY="ssh-ed25519 AAAA... deploy" ./deploy/provision.sh
 #
 # Idempotent: safe to re-run. Does NOT touch skalable-web.service,
 # saas-web.service, client-manager-*.service, or their nginx sites.
+#
+# It is also the ONLY thing that installs or updates the nightly backup
+# (backup.sh, communication-backup.service/.timer, /etc/communication,
+# /etc/skalable, /var/backups/communication): re-run it after a change to any
+# of those. See DEPLOYMENT.md section 6.
 set -euo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Much of what follows lands as root -- the sudoers rule, the units, the
+# backup script that runs every night. So install only what is committed, and
+# say which commit: a stray edit in the checkout would otherwise be installed
+# as root without anyone having reviewed it.
+command -v git >/dev/null 2>&1 || { echo "git is required (to check ${REPO})" >&2; exit 1; }
+# --show-toplevel, not just "inside some repository": a copy of deploy/
+# dropped inside an unrelated checkout must not pass for this one.
+if [ "$(git -C "${REPO}" rev-parse --show-toplevel 2>/dev/null)" != "$(cd "${REPO}" && pwd -P)" ] \
+   || ! git -C "${REPO}" rev-parse --verify -q HEAD >/dev/null; then
+  echo "${REPO} is not a git checkout -- clone the repository and run this from it" >&2
+  exit 1
+fi
+if ! git -C "${REPO}" diff --quiet HEAD --; then
+  echo "${REPO} has uncommitted changes to tracked files:" >&2
+  git -C "${REPO}" status --short --untracked-files=no >&2
+  echo "Refusing to install them as root. Commit, stash or 'git checkout -- .' first." >&2
+  exit 1
+fi
+# Clean is not enough: ubuntu owns this checkout and can commit to it, so a
+# commit made here (by hand, or by whoever got hold of ubuntu) would pass the
+# test above and be installed as root. Compare with what GitHub has on main;
+# anything else is shown, and installed only on an explicit confirmation typed
+# at the terminal. (ubuntu could also repoint `origin` -- hence its URL is
+# printed: check it, and check the sha against GitHub.)
+head="$(git -C "${REPO}" rev-parse HEAD)"
+origin_url="$(git -C "${REPO}" remote get-url origin 2>/dev/null || echo '(no origin)')"
+echo "==> checkout ${REPO} at ${head}"
+echo "    origin: ${origin_url}"
+# How that URL is actually reached: an sshCommand or a url.*.insteadOf in the
+# checkout's config could send the fetch below somewhere else entirely.
+git -C "${REPO}" config --get-regexp '^(core\.sshcommand|url\.)' | sed 's/^/    git config: /' || true
+echo "    ubuntu controls this checkout and its config: the real check is, from YOUR machine,"
+echo "      git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main   (same sha as above)"
+if ! git -C "${REPO}" fetch -q origin main; then
+  echo "could not fetch origin/main -- cannot compare ${head} with it" >&2
+  mismatch="fetch failed"
+elif [ "$(git -C "${REPO}" rev-parse FETCH_HEAD)" != "${head}" ]; then
+  upstream="$(git -C "${REPO}" rev-parse FETCH_HEAD)"
+  echo "HEAD ${head} is NOT origin/main ${upstream}:" >&2
+  echo "  commits here and not on origin/main:" >&2
+  git -C "${REPO}" log --oneline "${upstream}..${head}" | sed 's/^/    /' >&2
+  echo "  commits on origin/main and not here:" >&2
+  git -C "${REPO}" log --oneline "${head}..${upstream}" | sed 's/^/    /' >&2
+  mismatch="HEAD differs from origin/main"
+else
+  mismatch=""
+fi
+if [ -n "${mismatch}" ]; then
+  # From the terminal only: a pipe or a script cannot say yes for you, and
+  # with no terminal at all this fails, which is the safe answer.
+  printf 'Install %s anyway (%s)? Type its first 12 characters to confirm: ' "${head}" "${mismatch}" >&2
+  read -r answer < /dev/tty || answer=""
+  if [ "${answer}" != "${head:0:12}" ]; then
+    echo "not confirmed -- nothing installed" >&2
+    exit 1
+  fi
+fi
+echo "==> installing from ${REPO} at ${head}"
 
 ROOT=/srv/communication
 SHARED="${ROOT}/shared"
@@ -20,8 +88,22 @@ mkdir -p "${ROOT}/releases" "${ROOT}/bin" "${ROOT}/migrator" "${ROOT}/units" \
          "${SHARED}" "${SHARED}/data" "${SHARED}/uploads" "${SHARED}/backups"
 chmod 750 "${SHARED}/data" "${SHARED}/backups"
 
-echo "==> sqlite3 (remote-deploy.sh snapshots the database with it)"
+echo "==> sqlite3 (remote-deploy.sh and the nightly backup snapshot the database with it)"
 command -v sqlite3 >/dev/null || sudo apt-get install -y sqlite3
+
+# age encrypts the off-box copy of the nightly backup (DEPLOYMENT.md section
+# 6). It is in Ubuntu's universe component from 22.04 on; on a release or
+# mirror without it, say so rather than fail the whole provision -- it is only
+# needed once an off-box destination is configured.
+echo "==> age (encrypts the off-box backup copy)"
+if command -v age >/dev/null 2>&1; then
+  echo "    present"
+elif apt-cache show age >/dev/null 2>&1; then
+  sudo apt-get install -y age
+else
+  echo "    WARNING: no 'age' package in the configured apt sources -- the off-box"
+  echo "    backup copy will refuse to run until age is installed (DEPLOYMENT.md section 6)"
+fi
 
 echo "==> environment file"
 if [ ! -f "${SHARED}/env" ]; then
@@ -86,8 +168,11 @@ fi
 echo "==> sudoers for the deploy"
 # remote-deploy.sh restarts the service over SSH, and installs any systemd
 # unit that changed in the release (from ${ROOT}/units, shipped by the
-# workflow). Grant exactly those commands, rather than relying on the box's
-# current blanket passwordless sudo. Every argument is spelled out: sudo
+# workflow). Grant exactly those commands password-free; ubuntu's general
+# sudo asks for a password. Known issue, tracked separately: ${ROOT}/units is
+# writable by ubuntu, so the install rule below lets ubuntu put any unit it
+# likes in /etc/systemd/system without a password -- that is, become root.
+# Every argument is spelled out: sudo
 # 1.9.10+ rejects wildcards in command arguments, so the units are listed one
 # by one and must match remote-deploy.sh's invocations byte for byte.
 UNITS="communication-web.service communication-scheduler.service communication-scheduler.timer communication-metrics.service communication-metrics.timer"
@@ -120,6 +205,124 @@ sudo systemctl enable "${SERVICE}"
 # first release exists is harmless (the unit fails, the next tick retries).
 sudo systemctl enable --now communication-scheduler.timer
 sudo systemctl enable --now communication-metrics.timer
+
+echo "==> nightly backup"
+# Installed here and ONLY here: remote-deploy.sh and the workflow skip
+# communication-backup.* on purpose, because anything the deploy user could
+# stage for root to install would make that user root. A change to the unit,
+# the timer or backup.sh lands when this script is re-run by hand.
+#
+# Nothing below lives where ubuntu (the app and deploy user) can write:
+#   comm-backup                   system user the backup runs as; no login,
+#                                 no home, no groups in /etc/group -- the unit
+#                                 grants it `ubuntu` (to read the live data)
+#                                 and `skalable-backup` for its run only
+#   /var/backups/communication    the archives -- comm-backup 0700, files 0600
+#   /etc/communication/backup-env       this app's settings -- root 0600
+#   /etc/skalable/                      shared by every Skalable app's backup
+#                                       -- root:root 0755
+#   /etc/skalable/backup-remote.env     shared off-box settings -- root 0600
+#   /etc/skalable/backup-remote/        off-box tool config and keys --
+#       root:skalable-backup 0750, files 0640: the backup reads, cannot change
+# The two env files are read by systemd itself (EnvironmentFile) as root,
+# before it drops privileges, so they need no group. The client-manager
+# backup uses the same /etc/skalable files and the same group.
+sudo groupadd --system -f skalable-backup
+if ! id comm-backup >/dev/null 2>&1; then
+  sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin --comment "Communication nightly backup" comm-backup
+fi
+echo "    user comm-backup, group skalable-backup"
+
+sudo install -d -m 700 -o comm-backup -g comm-backup /var/backups/communication
+sudo install -d -m 755 -o root -g root /etc/communication /etc/skalable
+sudo install -d -m 750 -o root -g skalable-backup /etc/skalable/backup-remote
+# find does not follow symlinks (-P), and -type d / -type f never match one:
+# a link planted in there is neither chowned nor chmodded through.
+sudo find /etc/skalable/backup-remote -mindepth 1 -type d \
+  -exec chown root:skalable-backup {} + -exec chmod 750 {} +
+sudo find /etc/skalable/backup-remote -mindepth 1 -type f \
+  -exec chown root:skalable-backup {} + -exec chmod 640 {} +
+echo "    /var/backups/communication (comm-backup 0700), /etc/skalable/backup-remote (root:skalable-backup 0750)"
+
+# Never overwritten: these are edited by hand once created. Either may also
+# have been written by the client-manager provision first (the shared one).
+REMOTE_ENV=/etc/skalable/backup-remote.env
+if sudo test -f "${REMOTE_ENV}"; then
+  echo "    ${REMOTE_ENV} exists, left alone"
+else
+  sudo tee "${REMOTE_ENV}" >/dev/null <<'REMOTEEOF'
+# Off-box copy of the nightly backups, shared by every Skalable app on this
+# box (communication-backup, client-manager-backup). Each app then reads its
+# own /etc/<app>/backup-env, which overrides anything here.
+# Read by systemd (EnvironmentFile): one KEY=value per line, no quotes, no $.
+# Not in git. See the DEPLOYMENT.md backup section of either repository.
+#
+# Only the off-box keys below belong here. BACKUP_KEEP, BACKUP_DIR and
+# BACKUP_REMOTE_SUBDIR are per app: set them in /etc/<app>/backup-env only.
+#
+# EMPTY BACKUP_REMOTE = no off-box copy, and no error.
+# Setting it REQUIRES BACKUP_AGE_RECIPIENT (an age public key, age1...): every
+# copy is encrypted to it, and refused without it. Keep the private key OFF
+# this server.
+# Each app writes into its own folder under it: <BACKUP_REMOTE>/communication/,
+# <BACKUP_REMOTE>/client-manager/.
+# The credentials below can write AND delete in every app's folder: prefer a
+# destination that keeps deleted or overwritten files (bucket versioning or
+# object lock, rrsync -wo -no-del), or one key per app in /etc/<app>/backup-env.
+#
+# rclone: BACKUP_REMOTE=<remote>:<path>, e.g. b2:my-bucket/skalable
+# rsync:  BACKUP_REMOTE=user@host:/path/skalable, BACKUP_TOOL=rsync, and
+#         BACKUP_SSH=ssh -i /etc/skalable/backup-remote/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/skalable/backup-remote/known_hosts
+BACKUP_REMOTE=
+BACKUP_AGE_RECIPIENT=
+BACKUP_TOOL=rclone
+RCLONE_CONFIG=/etc/skalable/backup-remote/rclone.conf
+REMOTEEOF
+  echo "    wrote ${REMOTE_ENV} (no off-box copy configured)"
+fi
+
+APP_ENV=/etc/communication/backup-env
+if sudo test -f "${APP_ENV}"; then
+  echo "    ${APP_ENV} exists, left alone"
+else
+  sudo tee "${APP_ENV}" >/dev/null <<'APPEOF'
+# Read by communication-backup.service (systemd EnvironmentFile), AFTER
+# /etc/skalable/backup-remote.env: anything set here wins over it.
+# One KEY=value per line, no quotes, no $. Not in git; every value is
+# optional. See DEPLOYMENT.md section 6.
+#
+# Archives kept on this server, newest first.
+BACKUP_KEEP=14
+#
+# This app's folder under BACKUP_REMOTE (one plain name).
+#BACKUP_REMOTE_SUBDIR=communication
+#
+# To send this app somewhere else than the shared destination, set
+# BACKUP_REMOTE (and BACKUP_AGE_RECIPIENT, BACKUP_TOOL...) here.
+APPEOF
+  echo "    wrote ${APP_ENV}"
+fi
+# Read last, a line here that sets an off-box key to nothing silently
+# overrides the shared file for this app (no copy, or no encryption key).
+masking="$(sudo grep -E '^(BACKUP_REMOTE|BACKUP_AGE_RECIPIENT|BACKUP_TOOL|RCLONE_CONFIG|BACKUP_SSH)=[[:space:]"]*$' "${APP_ENV}" \
+  | grep -v '^[[:space:]]*#' | cut -d= -f1 | sort -u | tr '\n' ' ' || true)"
+if [ -n "${masking}" ]; then
+  echo "    WARNING: ${APP_ENV} sets ${masking}to nothing:"
+  echo "    it overrides ${REMOTE_ENV} for this app. Delete those lines unless intended."
+fi
+# Re-asserted on every run, whoever touched them since.
+sudo chown root:root "${REMOTE_ENV}" "${APP_ENV}"
+sudo chmod 600 "${REMOTE_ENV}" "${APP_ENV}"
+
+sudo install -m 755 -o root -g root "${REPO}/deploy/backup.sh" /usr/local/sbin/communication-backup
+sudo install -m 644 -o root -g root "${REPO}/deploy/communication-backup.service" /etc/systemd/system/
+sudo install -m 644 -o root -g root "${REPO}/deploy/communication-backup.timer" /etc/systemd/system/
+sudo systemctl daemon-reload
+# Restarted as well, so a changed schedule takes effect on a re-run.
+sudo systemctl enable --now communication-backup.timer
+sudo systemctl restart communication-backup.timer
+echo "    backup timer enabled -- next run: $(sudo systemctl show -p NextElapseUSecRealtime --value communication-backup.timer)"
 
 echo "==> nginx site"
 # Only install once the certificate exists. nginx-communication.conf references

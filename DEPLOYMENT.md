@@ -21,6 +21,7 @@ the only thing listening on the outside.
 | `communication-web` | **3001** | this app |
 | `communication-scheduler.timer` | -- | curls `/api/cron/publish-due` on :3001 once a minute |
 | `communication-metrics.timer` | -- | curls `/api/cron/refresh-metrics` on :3001 once an hour |
+| `communication-backup.timer` | -- | nightly archive of the database + uploads, section 6 |
 | `saas-web` | 3002 | the portal |
 | `client-manager-api` / `-web` | 3010 / 3011 | the CRM |
 
@@ -40,7 +41,17 @@ migrator/                 prisma CLI + prisma/ + prisma.config.ts, for migrate d
 shared/env                secrets, systemd EnvironmentFile syntax (chmod 600)
 shared/data/app.db        the database
 shared/uploads/           user media; every release's public/uploads is a symlink here
-shared/backups/           pre-<sha>.db snapshots, last ten kept
+shared/backups/           pre-<sha>.db snapshots, last ten kept (0600)
+```
+
+Outside `/srv`, out of the deploy user's reach (section 6):
+
+```
+/usr/local/sbin/communication-backup   deploy/backup.sh, installed by provision.sh
+/var/backups/communication/            nightly archives (comm-backup, 0700)
+/etc/communication/backup-env          this app's backup settings (root, 0600)
+/etc/skalable/backup-remote.env        off-box settings shared with the CRM (root, 0600)
+/etc/skalable/backup-remote/           off-box credentials (root:skalable-backup, 0750)
 ```
 
 ## 2. One-time setup
@@ -80,28 +91,116 @@ successful build -- so a red run there means missing secrets, not broken code.
 ### On the box
 
 Already done for the live deployment; `provision.sh` is idempotent, so
-re-running it is safe and is how a fresh box would be set up:
+re-running it is safe and is how a fresh box would be set up. It runs from a
+**clean git checkout** on the box: it installs things as root (the sudoers
+rule, the units, the backup script), so it refuses a tree with uncommitted
+changes to tracked files, fetches `origin/main` and, if HEAD is not exactly
+that commit, shows the difference and goes on only once you type the
+commit's first 12 characters. Clean is not enough on its own: `ubuntu` owns
+the checkout and can commit in it. It prints `origin`'s URL, any
+`core.sshCommand` / `url.*` rewrite in the checkout's git config, and the
+commit it installs from -- check them. The real check is `git ls-remote`
+run from your own machine (below): `ubuntu` controls everything the box
+itself can tell you.
+
+The box clones with a **read-only key of its own**, not your forwarded agent
+(`ssh -A` would let anything running as `ubuntu` use every key you hold for
+as long as you are connected). Once:
 
 ```bash
-scp -r deploy ubuntu@51.68.220.148:/tmp/communication-deploy
 ssh ubuntu@51.68.220.148
+ssh-keygen -t ed25519 -N '' -C 'comm read-only checkout' -f ~/.ssh/comm_readonly
+cat ~/.ssh/comm_readonly.pub
+# GitHub > Skalabledev/comm > Settings > Deploy keys > Add: paste it,
+# leave "Allow write access" UNCHECKED.
+GIT_SSH_COMMAND='ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes' \
+  git clone git@github.com:Skalabledev/comm.git ~/comm
+git -C ~/comm config core.sshCommand 'ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes'
+```
 
+If `~/comm` is already there (this repository does not record how it was
+first put on the box), keep it and point it at the read-only key instead of
+cloning again:
+
+```bash
+git -C ~/comm remote -v                  # must be Skalabledev/comm on github.com
+git -C ~/comm remote set-url origin git@github.com:Skalabledev/comm.git   # if not
+git -C ~/comm config core.sshCommand 'ssh -i ~/.ssh/comm_readonly -o IdentitiesOnly=yes'
+git -C ~/comm status                     # clean, on main
+git -C ~/comm pull --ff-only
+```
+
+(Or clone over HTTPS with a fine-grained token limited to read access on
+this one repository. If you must forward your agent after all, add the key
+with `ssh-add -c` so every use asks you first.)
+
+Then, each time:
+
+```bash
+cd ~/comm && git pull --ff-only
 DOMAIN=comm.skalable.fr \
 DEPLOY_PUBKEY="$(cat ~/.ssh/communication_deploy.pub)" \
-  bash /tmp/communication-deploy/provision.sh
+  ./deploy/provision.sh
 ```
 
 It creates the directory tree, writes `shared/env` with `CHANGE_ME`
 placeholders (and leaves an existing one alone), installs the deploy key, a
 sudoers rule limited to what `remote-deploy.sh` runs (restart the service,
-install a unit, reload, enable the timers), the systemd units, and -- once
-the certificate exists -- the nginx site.
+install a unit, reload, enable the timers), the systemd units, the nightly
+backup (section 6), and -- once the certificate exists -- the nginx site.
 
 After that first install the units are owned by deploys, not by
 `provision.sh`: the workflow ships `deploy/*.service` and `deploy/*.timer` to
 `units/`, and `remote-deploy.sh` installs whichever differ from
 `/etc/systemd/system`, reloads, enables both timers and restarts a changed
 one. Editing a unit is therefore a normal commit to `main`.
+
+The exception is the nightly backup: `communication-backup.service`,
+`communication-backup.timer` and `backup.sh` are installed by `provision.sh`
+and nothing else. The workflow does not ship them to `units/`, and
+`remote-deploy.sh` skips them should they ever be there. A change to any of
+them lands when `provision.sh` is re-run by hand.
+
+**Known issue, tracked separately.** What `ubuntu` has, as checked with
+`sudo -n -l` on 13 Nov 2026:
+
+- `(ALL : ALL) ALL`, **with** its password: `ubuntu` is the admin account.
+- **Without** password (`NOPASSWD`):
+  - `systemctl restart client-manager-api.service` and
+    `client-manager-web.service` (`/etc/sudoers.d/client-manager`, the CRM);
+  - `systemctl restart` of `saas-web` and of `skalable-web`;
+  - for this app (`/etc/sudoers.d/communication-deploy`, written by
+    `provision.sh`): `systemctl restart` / `status` of `communication-web`,
+    `systemctl daemon-reload`, `systemctl enable --now` and `restart` of
+    `communication-scheduler.timer` and `communication-metrics.timer`, and
+    `install -m 644 -o root -g root /srv/communication/units/<unit> /etc/systemd/system/<unit>`
+    for its five units (`communication-web.service`,
+    `communication-scheduler.{service,timer}`,
+    `communication-metrics.{service,timer}`).
+
+`/srv/communication/units/` is writable by `ubuntu`. Any shell as `ubuntu`
+-- the app if compromised, the CI deploy key -- can therefore write a unit
+with `User=root` there, install it, run `daemon-reload` and restart it:
+root, without the password. That reaches the whole box, not just this app:
+the CRM's dumps, the nightly archives here, `/etc/skalable/backup-remote`.
+Until it is fixed, treat every key that logs in as `ubuntu` as a root key.
+The backup is built not to depend on that and not to widen it (its units
+are not in that rule); it only gains its full value once the rule is gone.
+
+To check the sudo rules have not grown:
+
+```bash
+sudo -l -U ubuntu      # must list exactly the rules above
+```
+
+`provision.sh` compares HEAD with `origin/main`, but `ubuntu` controls the
+checkout's remote-tracking refs too. Before running it, compare with what
+GitHub has, read from your own machine:
+
+```bash
+git -C ~/comm rev-parse HEAD                                         # on the server
+git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main    # on your machine: same sha
+```
 
 ## 3. TLS ordering
 
@@ -173,9 +272,308 @@ ls -lt /srv/communication/shared/backups/      # pre-migration snapshots
 
 `remote-deploy.sh` snapshots the database with `VACUUM INTO` before every
 migration -- safe against a running writer, where a plain `cp` of a live
-SQLite file can capture a torn write -- and keeps the last ten. To restore one,
-stop the service, copy the snapshot over `app.db`, start it.
+SQLite file can capture a torn write -- keeps the last ten, and makes them
+0600. To restore one, follow the database steps of section 6 with the
+snapshot in place of the extracted `app.db`. These are rollback points for a
+bad migration, not backups: they live next to the data, under the deploy
+user's control. The nightly archives in section 6 are the backups.
 
 The unit runs with `ProtectSystem=strict`, so the process can write only to
 `shared/` and `releases/` (the latter for `.next/cache`). Adding a new writable
 location means adding a `ReadWritePaths=` line, or the app fails with EROFS.
+
+## 6. Nightly backup
+
+`communication-backup.timer` fires `communication-backup.service` every night
+at **03:45** server time (plus up to 15 min of random delay; half an hour
+after the CRM's 03:15 one). A missed night -- box down at that hour -- runs at
+the next boot (`Persistent=true`). The work is `deploy/backup.sh`, installed
+as `/usr/local/sbin/communication-backup`.
+
+### What one run does
+
+1. Snapshots `shared/data/app.db` with `VACUUM INTO`, opening it read-only.
+   It is one consistent state of the database even with the app writing at
+   the same time; a write in progress is waited for (up to 60 s).
+2. Runs `PRAGMA integrity_check` on the snapshot. Anything but `ok` fails the
+   run.
+3. Writes **one archive** per run, `communication-<UTC stamp>.tar.gz`, holding
+   `app.db` (the checked snapshot) at its root and `uploads/` (an empty
+   directory is fine). One file, rather than a database/uploads pair, so a
+   run is one unit everywhere: one name to rotate, encrypt, copy and restore,
+   and a database never restored next to uploads from another night. It is
+   preceded by a free-space check (about twice the last archive plus
+   64 MiB, else the run fails with the numbers), written as a hidden
+   `.partial`, checked (`gzip -t`, and the `app.db`
+   inside compared byte for byte with the checked snapshot), fsynced, then
+   renamed into place: a file named `communication-*.tar.gz` is always
+   complete.
+4. Deletes all but the newest `BACKUP_KEEP` (14) archives. Only names the
+   script generates are candidates; the archive just written is never
+   deleted, even under a clock gone backwards.
+5. If an off-box destination is set: encrypts the new archive with `age` and
+   copies it there (below).
+
+Any failure -- database missing, snapshot not `ok`, disk full, refused or
+failed off-box copy -- exits non-zero: the unit shows **failed** and the
+journal says why. A failed off-box copy leaves the local archive in place.
+
+An upload written at the very moment tar reads it is logged as a warning
+(tar exit 1) and the archive is kept; the file is in the next night's.
+
+### Who can read what
+
+| path | owner, mode | |
+|---|---|---|
+| `/usr/local/sbin/communication-backup` | root, 0755 | the script |
+| `/etc/systemd/system/communication-backup.{service,timer}` | root, 0644 | |
+| `/var/backups/communication/` | `comm-backup`, 0700; archives 0600 | |
+| `/etc/communication/backup-env` | root:root, 0600 | this app's settings |
+| `/etc/skalable/` | root:root, 0755 | shared by every Skalable app's backup |
+| `/etc/skalable/backup-remote.env` | root:root, 0600 | shared off-box settings |
+| `/etc/skalable/backup-remote/` | root:`skalable-backup`, 0750; files 0640 | rclone.conf, ssh key, known_hosts |
+
+The backup runs as **`comm-backup`**, a system user created for it alone (no
+login, no home, no supplementary group in `/etc/group`). The unit gives it two
+supplementary groups for the run only: `ubuntu`, to read `shared/data`
+(0750) and `app.db`, and `uploads/`; and `skalable-backup`, to read the
+off-box credentials. It is not root -- it needs no privilege beyond reading
+-- and it is not `ubuntu`:
+
+- `ubuntu` runs the app and receives the deploys. Were the archives its own,
+  a compromised app or deploy key could read or quietly rewrite every past
+  night. They are in `/var/backups/communication`, which `ubuntu` cannot
+  enter, and what runs (script, units, settings) is root-owned outside
+  `/srv`, so `ubuntu` cannot change it either. It already owns the live data,
+  so the backup gives it nothing it did not have.
+- Everything the backup reads is under `ubuntu`'s control (a crafted
+  `app.db`, a symlink planted in `uploads/`). It is read by a user that can
+  read nothing else of note, write nowhere but `/var/backups/communication`
+  (`ProtectSystem=strict`), and holds no capability.
+- The two env files are read by systemd itself, as root, before it switches
+  to `comm-backup`; they need no group. The credentials are read by the
+  script, hence the group. `comm-backup` reads them, cannot change them.
+- `shared/env` (the app's secrets) is made inaccessible to the unit.
+
+What those two groups give, beyond this app:
+
+- `ubuntu` is a whole user's group, not this app's: during a run
+  `comm-backup` can read **anything group-readable by `ubuntu`** on the box,
+  not only `/srv/communication` (`ProtectHome=true` hides `/home`, and the
+  unit writes nowhere but its own directory).
+- `skalable-backup` opens `/etc/skalable/backup-remote/` -- the off-box
+  credentials of **both** apps, since they are shared. Whoever runs as
+  either backup user can use them. Give the destination credentials that
+  can only add: an S3/B2 key without delete rights plus object lock or a
+  lifecycle rule for retention, or for rsync over ssh a `command="rrsync -wo
+  -no-del /srv/backups/skalable"` restriction in the destination's
+  `authorized_keys`. A key that can write and delete lets the CRM's backup
+  user delete this app's copies, and the other way round.
+
+**Caveat, tracked separately:** today `ubuntu` can become root without a
+password through the unit-install sudoers rule (section 2), so none of the above holds against
+`ubuntu` yet. The design does not lean on that, and adds nothing to it.
+
+The database is in SQLite's default rollback-journal mode, which a reader
+without write access handles fine. Should it ever be switched to WAL, the
+backup still works: without write access, sqlite opens the database
+read-only and `VACUUM INTO` still produces a consistent copy.
+
+### Settings
+
+The unit reads two optional files, both systemd `EnvironmentFile` syntax (one
+`KEY=value` per line, no quotes, no `$`), the second overriding the first:
+
+1. `/etc/skalable/backup-remote.env` -- **shared** with the CRM's backup:
+   `BACKUP_REMOTE`, `BACKUP_TOOL`, `BACKUP_AGE_RECIPIENT`, `BACKUP_SSH`,
+   `RCLONE_CONFIG`.
+2. `/etc/communication/backup-env` -- **this app's**: `BACKUP_KEEP`,
+   `BACKUP_REMOTE_SUBDIR` and `BACKUP_DIR` go here and **only** here (in the
+   shared file they would apply to the CRM too), plus anything from the
+   shared file it wants different here.
+
+The shared file serves the CRM only once its `shared-backup-env` branch
+(in progress) is merged **and** its `provision.sh` re-run: until then the
+CRM reads `/etc/client-manager/backup-env` alone. Deploy and provision the
+two together, so both apps read the same destination and the same group.
+
+| variable | default | |
+|---|---|---|
+| `BACKUP_KEEP` | 14 | archives kept on the box |
+| `BACKUP_REMOTE` | empty | off-box destination; empty = no copy, no error |
+| `BACKUP_REMOTE_SUBDIR` | `communication` | this app's folder under `BACKUP_REMOTE`; `remote:` gives `remote:communication`, `remote:path` gives `remote:path/communication` |
+| `BACKUP_AGE_RECIPIENT` | empty | age public key; **required** with `BACKUP_REMOTE` |
+| `BACKUP_TOOL` | `rclone` | `rclone` or `rsync` |
+| `BACKUP_SSH` | `ssh -o BatchMode=yes` | rsync's `-e` |
+| `RCLONE_CONFIG` | -- | read by rclone itself |
+| `BACKUP_DIR`, `BACKUP_DB`, `BACKUP_UPLOADS` | the paths above | for tests; leave alone |
+
+`provision.sh` writes both files with defaults if absent and never overwrites
+them (the shared one may already have been written by the CRM's provision;
+its template is the same, word for word, in both repositories); it
+re-asserts owner and mode on every run, and warns if
+`/etc/communication/backup-env` sets an off-box key (`BACKUP_REMOTE`,
+`BACKUP_AGE_RECIPIENT`, `BACKUP_TOOL`, `RCLONE_CONFIG`, `BACKUP_SSH`) to
+nothing, which would silently override the shared file for this app.
+
+### Run one now, check
+
+```bash
+sudo systemctl start communication-backup.service     # blocks until done
+systemctl status communication-backup.service         # "status=0/SUCCESS"
+sudo journalctl -u communication-backup -n 30 --no-pager
+systemctl list-timers communication-backup.timer      # next / last run
+sudo ls -l /var/backups/communication/
+# what is inside the newest one
+sudo tar -tzvf "$(sudo ls -1 /var/backups/communication/communication-*.tar.gz | tail -1)" | head
+```
+
+A failed night shows as `failed` in `systemctl --failed`, with the reason
+in the journal.
+
+### Off-box copy
+
+Off by default. When set, each new archive is encrypted with
+[age](https://age-encryption.org) and only the `.age` file is sent -- never
+the clear archive, never a sync of the directory (a wiped local directory
+must not wipe the copy). With `BACKUP_REMOTE` set and no
+`BACKUP_AGE_RECIPIENT`, the run **refuses** and fails. Retention at the
+destination is the destination's business (a bucket lifecycle rule, say).
+
+Files land at `<BACKUP_REMOTE>/communication/communication-<stamp>.tar.gz.age`;
+the CRM's at `<BACKUP_REMOTE>/client-manager/`. One `BACKUP_REMOTE` in the
+shared file therefore serves both apps -- and so does its credential: a
+shared key that can write and delete can do so in **both** apps' folders.
+Prefer one that can only add (see "Who can read what").
+
+1. **On your own machine**, not the server, make the key pair and keep the
+   private half safe (password manager, offline copy): without it the
+   copies cannot be read.
+   ```bash
+   age-keygen -o skalable-backup.key     # prints "Public key: age1..."
+   ```
+2. On the box, credentials for the tool, in `/etc/skalable/backup-remote/`:
+   - rclone: `sudo rclone config --config /etc/skalable/backup-remote/rclone.conf`
+     (a remote whose token rclone never needs to rewrite -- S3, B2, SFTP; the
+     file is read-only to the backup).
+   - rsync over ssh: `sudo ssh-keygen -t ed25519 -N '' -f /etc/skalable/backup-remote/id_ed25519`,
+     authorise its `.pub` on the destination, and pin the destination's
+     host key in `/etc/skalable/backup-remote/known_hosts` (from a machine
+     that already trusts it, not `ssh-keyscan` on the day). Create
+     `<path>` on the destination; rsync creates the `communication/` folder
+     in it, not the folders above. Better, make the key add-only there:
+     `command="rrsync -wo -no-del <path>",restrict ssh-ed25519 AAAA...` in the
+     destination's `authorized_keys`, and `BACKUP_REMOTE=backup@host:` (the
+     folder then lands at `<path>/communication`).
+3. Set the shared file (`sudo nano /etc/skalable/backup-remote.env`):
+   ```
+   BACKUP_REMOTE=b2:my-bucket/skalable
+   BACKUP_AGE_RECIPIENT=age1...
+   BACKUP_TOOL=rclone
+   RCLONE_CONFIG=/etc/skalable/backup-remote/rclone.conf
+   ```
+   or for rsync:
+   ```
+   BACKUP_REMOTE=backup@host.example:/srv/backups/skalable
+   BACKUP_AGE_RECIPIENT=age1...
+   BACKUP_TOOL=rsync
+   BACKUP_SSH=ssh -i /etc/skalable/backup-remote/id_ed25519 -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/etc/skalable/backup-remote/known_hosts
+   ```
+4. Re-run `./deploy/provision.sh` (it puts the credential files to
+   root:skalable-backup 0640), then run one now and check the journal ends
+   with `off-box copy done`.
+
+No restart is needed for a settings change: each run reads the files afresh.
+
+### Restore
+
+**Everything that writes under `/srv/communication` is done as `ubuntu`, never
+as root.** `shared/`, `data/` and `uploads/` belong to `ubuntu`, so any
+component under them can be a symlink `ubuntu` planted: a root `rsync`, `mv`
+or `install` there would follow it and write wherever it points
+(`/etc/cron.d`, say). Done as `ubuntu`, a planted link can only lead where
+`ubuntu` could write anyway. The archive is read out of
+`/var/backups/communication` as its owner, `comm-backup` (`sudo -u
+comm-backup cat`, into a pipe), so root itself is only ever `systemctl`. The
+working directory is `ubuntu`'s own and private (`mktemp -d` is 0700), never
+`/tmp`.
+
+On the box, as `ubuntu`:
+
+```bash
+D=/srv/communication/shared/data
+U=/srv/communication/shared/uploads
+W="$(mktemp -d ~/restore.XXXXXX)"           # private, 0700
+
+# 1. Unpack the archive into $W. -p keeps the archived modes, so the
+#    restored uploads stay group-readable for the next backup.
+#    a) one of this box's archives: comm-backup reads it, ubuntu unpacks it.
+sudo -u comm-backup ls -1 /var/backups/communication/   # pick one
+sudo -v                                                  # password now, not mid-pipe
+sudo -u comm-backup cat /var/backups/communication/communication-<stamp>.tar.gz | tar -xzp -C "$W"
+#    b) an off-box copy: see below, then
+#       tar -xzp -f ~/restore-in/communication-<stamp>.tar.gz -C "$W"
+sqlite3 "$W/app.db" 'PRAGMA integrity_check'            # must print: ok
+
+# 2. Stop everything that writes, and the backup (its timer and any run).
+sudo systemctl stop communication-backup.timer communication-backup.service \
+  communication-scheduler.timer communication-metrics.timer communication-web
+
+# 3. The database. The current file and its journals move aside under one
+#    suffix, so going back is the same moves in reverse; no stale -journal
+#    or -wal is left to be replayed into the restored file.
+S=".before-restore-$(date -u +%Y%m%dT%H%M%SZ)"
+for f in app.db app.db-journal app.db-wal app.db-shm; do
+  if [ -e "$D/$f" ]; then mv -- "$D/$f" "$D/$f$S"; fi
+done
+install -m 640 "$W/app.db" "$D/app.db"                  # owned by ubuntu
+
+# 4. Uploads: names are random and never reused, so add back what is
+#    missing and delete nothing newer. The app only ever writes plain files
+#    and folders, so this find, over BOTH trees, must print NOTHING. A link
+#    in the archive would be put back in uploads/, which the app serves as
+#    public/uploads -- a link to shared/env would publish the secrets. A link
+#    already in uploads/ would be followed by rsync (as ubuntu: nothing it
+#    could not write anyway, but not where it belongs). If it prints
+#    anything, the merge is skipped: stop there and look (the database is
+#    already in place, $W is kept for inspection). --no-links is a second
+#    lock: no link is copied, whatever the find missed.
+odd="$(find "$W/uploads" "$U" ! -type f ! -type d)"
+if [ -z "$odd" ]; then
+  rsync -a --no-links --ignore-existing "$W/uploads/" "$U/" && rm -rf "$W"
+else
+  printf '%s\n' "$odd"; echo "STOP: not a plain file or folder (above) -- uploads NOT restored"
+fi
+
+# 5. Start again, the backup timer included, and check.
+sudo systemctl start communication-web
+sudo systemctl start communication-scheduler.timer communication-metrics.timer \
+  communication-backup.timer
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/login   # 200
+sqlite3 "$D/app.db" 'PRAGMA integrity_check; SELECT count(*) FROM Post;'
+sudo journalctl -u communication-web -n 30 --no-pager
+sudo systemctl start communication-backup.service       # a fresh archive of the restored state
+```
+
+Once satisfied, delete the `*.before-restore-*` files in `$D`. To go back to
+them instead: stop the services as in step 2, `rm "$D/app.db"`, then move
+each `$D/<name>$S` back to `$D/<name>`, and start as in step 5. In a new
+shell, `$D` and `$S` are gone: set `D` again and find the suffix with
+`ls "$D"/*.before-restore-*` (`S=.before-restore-<the stamp shown>`).
+
+**From an off-box copy**, decrypt it **on your machine** (the private key
+never goes to the server) and upload the clear archive into a private
+directory of `ubuntu`'s -- not `/tmp`:
+
+```bash
+age -d -i skalable-backup.key -o communication-<stamp>.tar.gz communication-<stamp>.tar.gz.age
+ssh ubuntu@51.68.220.148 'mkdir -m 700 -p ~/restore-in'
+scp communication-<stamp>.tar.gz ubuntu@51.68.220.148:restore-in/
+```
+
+then follow the steps above with 1b, and `rm -r ~/restore-in` at the end.
+
+An archive from before a migration that has since run is older than the
+schema: restore it, then let the next deploy (or `prisma migrate deploy`
+from `/srv/communication/migrator`, as `remote-deploy.sh` does) bring it
+forward.
