@@ -513,7 +513,10 @@ done
 install -m 640 "$W/app.db" "$D/app.db"                  # owned by ubuntu
 
 # 4. Uploads: names are random and never reused, so add back what is
-#    missing and delete nothing newer.
+#    missing and delete nothing newer. The app never makes links: the find
+#    must print nothing. If it prints any, or rsync fails (a link refused as
+#    ubuntu, exit 23), stop and look -- the database is already in place.
+find "$U" -type l
 rsync -a --ignore-existing "$W/uploads/" "$U/"
 rm -rf "$W"
 
