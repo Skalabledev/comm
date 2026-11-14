@@ -28,6 +28,11 @@ Description=Communication backup (SQLite + uploads)
 # default. A wrong clock at boot is handled by the script instead: it never
 # deletes the archive it just wrote (see "retention" in backup.sh).
 After=time-sync.target
+# A failed run mails "[Skalable] échec : communication-backup.service"
+# through the alert units the CRM's provision.sh installs (its DEPLOYMENT.md
+# section 11); before that, systemd only logs that the unit is missing. Its
+# daily skalable-checks also mails if no run has succeeded for 36 hours.
+OnFailure=skalable-alert@%n.service
 
 [Service]
 Type=oneshot

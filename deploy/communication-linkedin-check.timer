@@ -1,0 +1,17 @@
+# /etc/systemd/system/communication-linkedin-check.timer
+#
+# Runs communication-linkedin-check.service once a day: at most one mail a
+# day while an account needs reconnecting. Installed by deploy/provision.sh
+# only.
+
+[Unit]
+Description=Daily check of the LinkedIn tokens
+
+[Timer]
+OnCalendar=*-*-* 09:00:00
+RandomizedDelaySec=30min
+# A day missed by downtime is checked at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

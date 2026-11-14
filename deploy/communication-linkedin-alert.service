@@ -1,0 +1,58 @@
+# /etc/systemd/system/communication-linkedin-alert.service
+#
+# Mails "[Skalable] LinkedIn : reconnexion nécessaire" (or "la vérification a
+# échoué"). Not started by hand: communication-linkedin-check.service starts
+# it when it fails (OnFailure=). The text depends only on the check's exit
+# status, read with systemctl show; the counts and dates stay in the check's
+# journal. Installed by deploy/provision.sh only. See DEPLOYMENT.md section 7.
+#
+# Runs as `skalable-alert` with /etc/skalable/alerts.env: the shared alert
+# user, script and settings of the CRM's repository (client_manager,
+# DEPLOYMENT.md section 11), which must be provisioned first. Until then this
+# unit fails ("user not found") and the check's failure is only in the
+# journal. It never opens app.db: the user that reads it is the check's.
+
+[Unit]
+Description=Communication: LinkedIn alert mail
+StartLimitIntervalSec=1h
+StartLimitBurst=5
+
+[Service]
+Type=oneshot
+User=skalable-alert
+Group=skalable-alert
+# Missing is fine (the leading "-"): no recipient, the alert is only logged.
+EnvironmentFile=-/etc/skalable/alerts.env
+ExecStart=/usr/local/sbin/communication-linkedin-check --alert
+TimeoutStartSec=2min
+
+# --- hardening ---
+# Nothing of the app: not its database (it is the check's business, not
+# this user's), not its settings, nor any other app's.
+InaccessiblePaths=-/etc/client-manager -/etc/communication -/etc/saas
+InaccessiblePaths=-/etc/skalable/backup-remote -/etc/skalable/backup-remote.env
+InaccessiblePaths=-/var/backups -/srv
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+# AF_UNIX: systemctl show, over the system bus. INET: SMTP and DNS.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

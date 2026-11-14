@@ -178,7 +178,8 @@ git ls-remote git@github.com:Skalabledev/comm.git refs/heads/main    # on your m
 
 **Deploys install no unit.** `provision.sh` installs all of them
 (`communication-web.service`, `communication-scheduler.{service,timer}`,
-`communication-metrics.{service,timer}`, `communication-backup.{service,timer}`)
+`communication-metrics.{service,timer}`, `communication-backup.{service,timer}`,
+`communication-linkedin-check.{service,timer}`, `communication-linkedin-alert.service`)
 as root 0644 from the verified commit's git objects (above), reloads systemd, enables the timers,
 restarts a timer whose unit changed, and restarts `communication-web` only if
 its unit changed and it is running. Changing a unit is therefore a commit to
@@ -507,6 +508,12 @@ as `/usr/local/sbin/communication-backup`.
 Any failure -- database missing, snapshot not `ok`, disk full, refused or
 failed off-box copy -- exits non-zero: the unit shows **failed** and the
 journal says why. A failed off-box copy leaves the local archive in place.
+A failed run also mails `[Skalable] échec : communication-backup.service`
+(`OnFailure=skalable-alert@%n.service`), and the CRM's daily checks mail when
+no run has succeeded for 36 hours. Both come from the CRM's repository
+(client_manager, DEPLOYMENT.md section 11): until its `provision.sh` has
+run, systemd only logs that `skalable-alert@communication-backup.service.service`
+does not exist.
 
 An upload written at the very moment tar reads it is logged as a warning
 (tar exit 1) and the archive is kept; the file is in the next night's.
@@ -792,3 +799,61 @@ An archive from before a migration that has since run is older than the
 schema: restore it, then let the next deploy (or `prisma migrate deploy`
 from `/srv/communication/migrator`, as `remote-deploy.sh` does) bring it
 forward.
+
+## 7. LinkedIn token check
+
+A LinkedIn token lasts about 60 days, and only a reconnection from the
+Accounts page renews it; once it has expired, scheduled posts and metrics for
+that account fail. `communication-linkedin-check.timer` checks every day
+(09:00 + up to 30 min, `Persistent=true`) and mails
+`[Skalable] LinkedIn : reconnexion nécessaire` when an account has expired
+or expires within 7 days -- once a day while it lasts -- and
+`[Skalable] LinkedIn : la vérification a échoué` when the check could not
+run. Silent otherwise.
+
+The mail goes through the **CRM's shared alert mechanism** (client_manager,
+DEPLOYMENT.md section 11: the `skalable-alert` user and script,
+`/etc/skalable/alerts.env`). Provision the CRM first; without it the check
+runs and fails in `systemctl --failed`, but nothing is mailed, and this
+`provision.sh` says so.
+
+### Two units, two users
+
+| unit | runs as | reads | cannot read |
+|---|---|---|---|
+| `communication-linkedin-check.service` | `comm-check` (+ group `ubuntu` for the run) | `shared/data/app.db`, read-only | `/etc/skalable` (SMTP password, backup credentials), every app's settings, the rest of `/srv`, `/var/backups`; no network at all |
+| `communication-linkedin-alert.service` | `skalable-alert` (the CRM's) | `/etc/skalable/alerts.env`, through systemd | `/srv` (so not app.db), every app's settings, `/var/backups` |
+
+`app.db` belongs to `ubuntu`, so a compromised app or deploy key can craft
+it. The user that opens it (`sqlite3 -safe -readonly`, schema functions not
+trusted) therefore holds nothing worth taking: not the SMTP password, not a
+network. And the user that holds the password never opens it. The check
+passes its verdict through its **exit status** alone (`0` fine, `3` expires
+within 7 days, `4` expired, `1` the check failed); a non-zero status fails
+the unit, whose `OnFailure=` starts the alert unit, which reads that status
+with `systemctl show` and mails a fixed text for it. The counts and dates
+(never an account id, a name or a token) are in the check's journal only:
+
+```
+LinkedIn: 1 expired (earliest 2026-11-12 17:56 UTC), 1 expiring within 7 days (first 2026-11-17 17:56 UTC)
+```
+
+`comm-check` is a system user of its own (no login, no home, owns nothing),
+not `comm-backup`: a process running as `comm-backup` could rewrite the
+archives it owns, or trace the backup while it runs.
+
+Both units, `/usr/local/sbin/communication-linkedin-check` (`deploy/linkedin-check.sh`,
+both modes) and the user are installed by `provision.sh` only.
+
+### Run it now
+
+```bash
+sudo systemctl start communication-linkedin-check.service   # fails (3 or 4) when something is due
+journalctl -u communication-linkedin-check -n 20 --no-pager  # the counts and dates
+journalctl -u communication-linkedin-alert -n 20 --no-pager  # "alert sent: ..."
+systemctl list-timers communication-linkedin-check.timer
+```
+
+Then reconnect on https://comm.skalable.fr/accounts ("Connect with
+LinkedIn", signed in as the same LinkedIn member): the token is renewed in
+place and the next day's check is silent.
