@@ -9,9 +9,10 @@
 # saas-web.service, client-manager-*.service, or their nginx sites.
 #
 # It is also the ONLY thing that installs or updates the systemd units (web,
-# scheduler, metrics, backup), the sudoers rule and the nightly backup
-# (backup.sh, /etc/communication, /etc/skalable, /var/backups/communication):
-# deploys install none of them. Re-run it after a change to any of those.
+# scheduler, metrics, backup, LinkedIn check), the sudoers rule, the nightly
+# backup (backup.sh, /etc/communication, /etc/skalable,
+# /var/backups/communication) and the LinkedIn check (linkedin-check.sh, the
+# comm-check user): deploys install none of them. Re-run it after a change to any of those.
 # See DEPLOYMENT.md sections 2 and 6.
 set -euo pipefail
 
@@ -128,10 +129,13 @@ for name in communication-web.service \
             communication-scheduler.service communication-scheduler.timer \
             communication-metrics.service communication-metrics.timer \
             communication-backup.service communication-backup.timer \
+            communication-linkedin-check.service communication-linkedin-check.timer \
+            communication-linkedin-alert.service \
             nginx-communication.conf; do
   stage_file "${name}" 100644
 done
 stage_file backup.sh 100755
+stage_file linkedin-check.sh 100755
 echo "    staged from git objects of ${head} into ${STAGE} (root 0700)"
 
 ROOT=/srv/communication
@@ -508,6 +512,43 @@ if unit_changed communication-backup.timer; then
   echo "    restarted communication-backup.timer"
 fi
 echo "    backup timer enabled -- next run: $(sudo systemctl show -p NextElapseUSecRealtime --value communication-backup.timer)"
+
+echo "==> LinkedIn token check"
+# Daily; mails when an account has expired or expires within 7 days
+# (DEPLOYMENT.md section 7). Two units, two users: the check reads app.db as
+# comm-check -- a system user for this alone, owning nothing, given the
+# ubuntu group by its unit only -- and never sees the SMTP password; the mail
+# is sent by communication-linkedin-alert.service as the CRM's skalable-alert
+# user, which never opens app.db. Not comm-backup: that user owns the
+# archives, and a process of the same user could rewrite them or trace the
+# backup while it runs.
+if ! id comm-check >/dev/null 2>&1; then
+  sudo useradd --system --user-group --no-create-home --home-dir /nonexistent \
+    --shell /usr/sbin/nologin --comment "Communication LinkedIn token check" comm-check
+fi
+echo "    user comm-check"
+sudo install -m 755 -o root -g root "${STAGE}/linkedin-check.sh" /usr/local/sbin/communication-linkedin-check
+install_unit communication-linkedin-check.service
+install_unit communication-linkedin-check.timer
+install_unit communication-linkedin-alert.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now communication-linkedin-check.timer
+if unit_changed communication-linkedin-check.timer; then
+  sudo systemctl restart communication-linkedin-check.timer
+  echo "    restarted communication-linkedin-check.timer"
+fi
+echo "    LinkedIn check enabled -- next run: $(sudo systemctl show -p NextElapseUSecRealtime --value communication-linkedin-check.timer)"
+# The mail side (the skalable-alert user and script, /etc/skalable/alerts.env,
+# skalable-alert@.service for the backup's OnFailure=) comes from the CRM's
+# provision.sh. Without it the checks still run; their failures are in the
+# journal only.
+if ! id skalable-alert >/dev/null 2>&1 || [ ! -x /usr/local/sbin/skalable-alert ] \
+   || ! sudo test -f /etc/systemd/system/skalable-alert@.service; then
+  echo "    WARNING: the shared alert mails are not installed (skalable-alert user,"
+  echo "    /usr/local/sbin/skalable-alert, skalable-alert@.service): run the CRM's"
+  echo "    deploy/provision.sh (client_manager, DEPLOYMENT.md section 11). Until then"
+  echo "    a failed backup or LinkedIn check is only logged, not mailed."
+fi
 
 echo "==> nginx site"
 # Only install once the certificate exists. nginx-communication.conf references

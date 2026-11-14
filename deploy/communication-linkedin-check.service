@@ -1,0 +1,66 @@
+# /etc/systemd/system/communication-linkedin-check.service
+#
+# Daily: are LinkedIn accounts expired, or expiring within 7 days? Fired by
+# communication-linkedin-check.timer; run it now with
+#   sudo systemctl start communication-linkedin-check.service
+#   journalctl -u communication-linkedin-check -n 20 --no-pager
+# The work is deploy/linkedin-check.sh, installed as
+# /usr/local/sbin/communication-linkedin-check. Installed by deploy/provision.sh
+# ONLY, like every unit here. See DEPLOYMENT.md section 7.
+#
+# The unit FAILS (exit 3: expiring soon, 4: expired, 1: the check failed)
+# when there is something to do: `systemctl --failed` shows it, and
+# OnFailure= has communication-linkedin-alert.service mail it.
+#
+# Runs as `comm-check`, a system user that exists for this alone and owns
+# nothing. It reads app.db -- ubuntu's, so possibly crafted -- through the
+# ubuntu group given to this unit only, and that is all it can read: no
+# network, no /etc/skalable (the SMTP password in alerts.env, the off-box
+# backup credentials), no other app's settings, nothing else of /srv. The
+# mail is sent by another unit, as another user, that never opens app.db.
+
+[Unit]
+Description=Communication: LinkedIn tokens expired or about to expire
+OnFailure=communication-linkedin-alert.service
+
+[Service]
+Type=oneshot
+User=comm-check
+Group=comm-check
+# ubuntu: read shared/data (0750) and app.db.
+SupplementaryGroups=ubuntu
+UMask=0077
+LimitCORE=0
+ExecStart=/usr/local/sbin/communication-linkedin-check
+TimeoutStartSec=5min
+
+# --- hardening ---
+# Of /srv, only the database's directory, read-only.
+TemporaryFileSystem=/srv:ro
+BindReadOnlyPaths=-/srv/communication/shared/data
+# Every settings file group ubuntu can read, and all of /etc/skalable.
+InaccessiblePaths=-/etc/communication -/etc/client-manager -/etc/saas
+InaccessiblePaths=-/etc/skalable -/var/backups
+PrivateNetwork=true
+RestrictAddressFamilies=none
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
