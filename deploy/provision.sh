@@ -175,55 +175,6 @@ else
   echo "    backup copy will refuse to run until age is installed (DEPLOYMENT.md section 6)"
 fi
 
-echo "==> environment file"
-if [ ! -f "${SHARED}/env" ]; then
-  cat > "${SHARED}/env" <<'ENVEOF'
-# Read by communication-web.service (systemd EnvironmentFile).
-#
-# systemd's parser is simpler than dotenv's: one line per value, no `export`,
-# no shell interpolation. Quotes ARE stripped.
-
-# Outside the release directory, so a release swap cannot take it along.
-DATABASE_URL=file:/srv/communication/shared/data/app.db
-
-APP_BASE_URL=https://CHANGE_ME
-LINKEDIN_REDIRECT_URI=https://CHANGE_ME/api/auth/linkedin/callback
-
-LINKEDIN_CLIENT_ID=CHANGE_ME
-LINKEDIN_CLIENT_SECRET=CHANGE_ME
-LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED=false
-
-BLUESKY_SERVICE_URL=https://bsky.social
-
-# App login (see scripts/auth-credentials.ts). The hash uses ":" separators
-# so that `set -a; . env` in remote-deploy.sh cannot expand part of it away.
-AUTH_USERNAME=CHANGE_ME
-AUTH_PASSWORD_HASH=CHANGE_ME
-AUTH_SECRET=CHANGE_ME
-
-# Single sign-on with the Skalable portal. Must equal the portal's
-# AUTH_SECRET byte for byte; empty disables SSO and nothing changes.
-PORTAL_AUTH_SECRET=
-PORTAL_LOGIN_URL=https://saas.skalable.fr/login
-
-# This deployment's id in the portal catalogue; per-user grants are
-# checked against it.
-PORTAL_TOOL_ID=communication
-
-# Bearer token the timers present to POST /api/cron/publish-due (once a
-# minute) and POST /api/cron/refresh-metrics (once an hour). Any 32+
-# character random string:
-#   openssl rand -base64 32
-# Empty leaves both endpoints refusing everyone: scheduled posts wait for
-# "Publish now" and metrics for "Refresh now".
-SCHEDULER_SECRET=CHANGE_ME
-ENVEOF
-  echo "    created ${SHARED}/env -- FILL IN THE CHANGE_ME VALUES"
-else
-  echo "    ${SHARED}/env exists, left alone"
-fi
-chmod 600 "${SHARED}/env"
-
 echo "==> deploy key"
 if [ -n "${DEPLOY_PUBKEY}" ]; then
   mkdir -p ~/.ssh && chmod 700 ~/.ssh
@@ -289,6 +240,105 @@ else
 fi
 sudo visudo -c -q
 
+echo "==> environment file"
+# Right before the units that read it: a failure in between would otherwise
+# leave /etc/communication/env in place while the old units still read the
+# old file.
+# The app's settings live in /etc/communication/env, root:ubuntu 0640, in a
+# directory only root can write. systemd reads every EnvironmentFile as root,
+# before it drops to User=ubuntu: under /srv (ubuntu's) the file could be
+# swapped for a link to any root-only KEY=value file -- the off-box backup
+# credentials -- and read back from the process environment. ubuntu still
+# reads this one (remote-deploy.sh sources it for the migration); it cannot
+# change what systemd reads. Edited with `sudoedit`.
+APP_USER=ubuntu
+ETC_DIR=/etc/communication
+ENV_FILE="${ETC_DIR}/env"
+OLD_ENV="${SHARED}/env"
+# as_app <cmd...>: runs it as ${APP_USER}, never as root. Reading the old file
+# with ubuntu's own rights means a link planted there reaches nothing ubuntu
+# could not already read -- the copy below cannot become the exploit it fixes.
+as_app() {
+  if [ "$(id -un)" = "${APP_USER}" ]; then "$@"; else sudo -u "${APP_USER}" -- "$@"; fi
+}
+env_template() {
+  cat <<'ENVEOF'
+# Read by communication-web, -scheduler and -metrics (systemd
+# EnvironmentFile), and sourced by remote-deploy.sh for the migration.
+# root:ubuntu 0640 in a root-owned directory: ubuntu reads it, cannot
+# replace it. Edit with `sudoedit /etc/communication/env`.
+#
+# systemd's parser is simpler than dotenv's: one line per value, no `export`,
+# no shell interpolation. Quotes ARE stripped.
+
+# Outside the release directory, so a release swap cannot take it along.
+DATABASE_URL=file:/srv/communication/shared/data/app.db
+
+APP_BASE_URL=https://CHANGE_ME
+LINKEDIN_REDIRECT_URI=https://CHANGE_ME/api/auth/linkedin/callback
+
+LINKEDIN_CLIENT_ID=CHANGE_ME
+LINKEDIN_CLIENT_SECRET=CHANGE_ME
+LINKEDIN_COMMUNITY_MANAGEMENT_APPROVED=false
+
+BLUESKY_SERVICE_URL=https://bsky.social
+
+# App login (see scripts/auth-credentials.ts). The hash uses ":" separators
+# so that `set -a; . env` in remote-deploy.sh cannot expand part of it away.
+AUTH_USERNAME=CHANGE_ME
+AUTH_PASSWORD_HASH=CHANGE_ME
+AUTH_SECRET=CHANGE_ME
+
+# Single sign-on with the Skalable portal. Must equal the portal's
+# AUTH_SECRET byte for byte; empty disables SSO and nothing changes.
+PORTAL_AUTH_SECRET=
+PORTAL_LOGIN_URL=https://saas.skalable.fr/login
+
+# This deployment's id in the portal catalogue; per-user grants are
+# checked against it.
+PORTAL_TOOL_ID=communication
+
+# Bearer token the timers present to POST /api/cron/publish-due (once a
+# minute) and POST /api/cron/refresh-metrics (once an hour). Any 32+
+# character random string:
+#   openssl rand -base64 32
+# Empty leaves both endpoints refusing everyone: scheduled posts wait for
+# "Publish now" and metrics for "Refresh now".
+SCHEDULER_SECRET=CHANGE_ME
+ENVEOF
+}
+sudo install -d -m 755 -o root -g root "${ETC_DIR}"
+if sudo test -L "${ENV_FILE}" || { sudo test -e "${ENV_FILE}" && ! sudo test -f "${ENV_FILE}"; }; then
+  echo "refusing: ${ENV_FILE} exists and is not a regular file -- inspect it" >&2
+  exit 1
+fi
+if sudo test -f "${ENV_FILE}"; then
+  echo "    ${ENV_FILE} exists, left alone"
+elif [ -e "${OLD_ENV}" ] || [ -L "${OLD_ENV}" ]; then
+  # First run since the move: copy the live file over, byte for byte. Only a
+  # plain file of ubuntu's, with one name (stat does not follow links): a
+  # link, a hard link or anything else is refused, and nothing is installed.
+  kind="$(stat -c '%F:%U:%h' -- "${OLD_ENV}")"
+  case "${kind}" in
+    "regular file:${APP_USER}:1"|"regular empty file:${APP_USER}:1") ;;
+    *) echo "refusing to migrate ${OLD_ENV}: ${kind} (expected a regular file owned by ${APP_USER}, one link)." >&2
+       echo "No unit installed. Inspect it (ls -la ${SHARED}), restore a plain file, re-run." >&2
+       exit 1 ;;
+  esac
+  as_app cat -- "${OLD_ENV}" | sudo tee "${STAGE}/env" >/dev/null
+  sudo install -m 640 -o root -g "${APP_USER}" "${STAGE}/env" "${ENV_FILE}"
+  as_app cat -- "${OLD_ENV}" | sudo cmp -s - "${ENV_FILE}" \
+    || { echo "${OLD_ENV} changed while it was copied -- re-run" >&2; sudo rm -f -- "${ENV_FILE}"; exit 1; }
+  echo "    copied ${OLD_ENV} -> ${ENV_FILE}"
+else
+  env_template | sudo tee "${STAGE}/env" >/dev/null
+  sudo install -m 640 -o root -g "${APP_USER}" "${STAGE}/env" "${ENV_FILE}"
+  echo "    created ${ENV_FILE} -- FILL IN THE CHANGE_ME VALUES (sudoedit ${ENV_FILE})"
+fi
+# Re-asserted on every run, whoever touched it since.
+sudo chown root:"${APP_USER}" "${ENV_FILE}"
+sudo chmod 640 "${ENV_FILE}"
+
 echo "==> systemd units"
 for name in communication-web.service \
             communication-scheduler.service communication-scheduler.timer \
@@ -320,6 +370,23 @@ if unit_changed "${SERVICE}.service"; then
   else
     echo "    ${SERVICE} not running -- new unit used on its next start"
   fi
+fi
+
+# Every unit now reads ${ENV_FILE}, and the running web service was restarted
+# onto it above (the timers' next tick reads it). The old file is set aside,
+# not deleted -- it is the rollback -- under a name nothing reads, and stays
+# ubuntu's: it holds nothing ubuntu cannot read in ${ENV_FILE} anyway.
+if [ -L "${OLD_ENV}" ]; then
+  echo "    WARNING: ${OLD_ENV} is a symbolic link. Nothing reads it any more; remove it: rm ${OLD_ENV}"
+elif [ -f "${OLD_ENV}" ]; then
+  if ! as_app cat -- "${OLD_ENV}" | sudo cmp -s - "${ENV_FILE}"; then
+    echo "    NOTE: ${OLD_ENV} differs from ${ENV_FILE}, which is the one in use."
+    echo "    Compare before deleting the old one: diff ${OLD_ENV}.migrated-* ${ENV_FILE}"
+  fi
+  retired="${OLD_ENV}.migrated-$(date -u +%Y%m%dT%H%M%SZ)"
+  as_app mv -- "${OLD_ENV}" "${retired}"
+  as_app chmod 600 -- "${retired}"
+  echo "    ${OLD_ENV} retired as ${retired} -- nothing reads it; delete it once the app is checked"
 fi
 
 echo "==> nightly backup"
@@ -463,4 +530,4 @@ else
 fi
 
 echo
-echo "done. next: fill in ${SHARED}/env, then push to main."
+echo "done. next: fill in ${ENV_FILE} (sudoedit ${ENV_FILE}), then push to main."

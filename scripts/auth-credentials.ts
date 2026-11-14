@@ -1,4 +1,4 @@
-// Generates the AUTH_* values for shared/env. Run with:
+// Generates the AUTH_* values for /etc/communication/env. Run with:
 //   npx tsx scripts/auth-credentials.ts [password]
 // With no argument a strong password is generated for you.
 //

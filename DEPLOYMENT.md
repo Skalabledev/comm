@@ -36,7 +36,8 @@ bin/remote-deploy.sh      installed by the workflow on every deploy
 current -> releases/<sha>
 releases/<sha>/           server.js, .next/, node_modules/, public/
 migrator/                 prisma CLI + prisma/ + prisma.config.ts, for migrate deploy
-shared/env                secrets, systemd EnvironmentFile syntax (chmod 600)
+shared/env.migrated-<UTC>  the settings before they moved to /etc (section 4);
+                          read by nothing, delete once checked
 shared/data/app.db        the database
 shared/uploads/           user media; every release's public/uploads is a symlink here
 shared/backups/           pre-<sha>.db snapshots, last ten kept (0600)
@@ -47,6 +48,8 @@ Outside `/srv`, out of the deploy user's reach (section 6):
 ```
 /usr/local/sbin/communication-backup   deploy/backup.sh, installed by provision.sh
 /var/backups/communication/            nightly archives (comm-backup, 0700)
+/etc/communication/env                 the app's settings, systemd EnvironmentFile
+                                       syntax (root:ubuntu 0640, section 4)
 /etc/communication/backup-env          this app's backup settings (root, 0600)
 /etc/skalable/backup-remote.env        off-box settings shared with the CRM (root, 0600)
 /etc/skalable/backup-remote/           off-box credentials (root:skalable-backup, 0750)
@@ -155,11 +158,12 @@ DEPLOY_PUBKEY="$(cat ~/.ssh/communication_deploy.pub)" \
   ./deploy/provision.sh
 ```
 
-It creates the directory tree, writes `shared/env` with `CHANGE_ME`
-placeholders (and leaves an existing one alone), installs the deploy key, a
-sudoers rule limited to what `remote-deploy.sh` runs (restart the web
-service, and its status), every systemd unit, the nightly backup (section 6),
-and -- once the certificate exists -- the nginx site.
+It creates the directory tree, writes `/etc/communication/env` with
+`CHANGE_ME` placeholders (leaves an existing one alone, and moves the old
+`shared/env` there on a box set up before: section 4), installs the deploy
+key, a sudoers rule limited to what `remote-deploy.sh` runs (restart the web
+service), every systemd unit, the nightly backup (section 6), and -- once the
+certificate exists -- the nginx site.
 
 `provision.sh` compares HEAD with `origin/main`, but `ubuntu` controls the
 checkout's remote-tracking refs too. Before running it, compare with what
@@ -257,20 +261,24 @@ checks above do not stop a compromised `ubuntu`) -- and capture the password or 
 compromise of `ubuntu` as serious still; the next step is a dedicated
 `deploy` user, without a password sudo, for CI keys, separate from the admin.
 
-**Root files `ubuntu` can still read.** Every app's unit reads its
-`EnvironmentFile` from under `/srv/<app>/shared` (here `shared/env`), a
-directory `ubuntu` controls -- and systemd reads that file **as root**, before
-dropping to `User=ubuntu`. So `ubuntu` (any shell as it, any CI key) can
-replace `shared/env` with a link to a root-only file in `KEY=value` or INI
-form, restart the service (or kill it: `Restart=always`), and read the
-values in the process's `/proc/<pid>/environ`. That reaches
+**Root files `ubuntu` could read through systemd -- closed by the move to
+`/etc`.** systemd reads every `EnvironmentFile` **as root**, before dropping
+to `User=ubuntu`. While the app's was `shared/env`, in a directory `ubuntu`
+controls, `ubuntu` (any shell as it, any CI key) could replace it with a link
+to a root-only file in `KEY=value` or INI form, restart the service (or kill
+it: `Restart=always`), and read the values in `/proc/<pid>/environ` --
 `/etc/skalable/backup-remote.env`, `/etc/skalable/backup-remote/rclone.conf`
--- the **off-box backup credentials** -- and any other such file. Not root,
-but those secrets. Until the apps' env files move out of `ubuntu`'s reach
-(`/etc/<app>/`, root 0600; a separate task across the three apps), give the
-off-box destination credentials that can only add: write-only or
-append-only (no delete, no overwrite: bucket versioning or object lock, or
-`rrsync -wo -no-del`), so a leaked key cannot erase the copies.
+(the **off-box backup credentials**) and any other such file. The units now
+read `/etc/communication/env`, root:ubuntu 0640 in a root-owned directory:
+`ubuntu` reads it (its own app's settings, which it runs with anyway) but can
+neither change nor replace it, so it no longer chooses what systemd reads.
+Until `provision.sh` has been re-run on the box after this change (section
+4, "Moving the settings to /etc"), the old units still read `shared/env` and
+the hole is open. The portal's and the CRM's units get the same move in their
+own repositories; until each is provisioned, the hole stays open through
+them. Write-only or append-only credentials for the off-box destination (no
+delete, no overwrite: bucket versioning or object lock, or `rrsync -wo
+-no-del`) remain the right choice either way.
 
 ### Switching an existing box over
 
@@ -336,11 +344,22 @@ certificate expires.
 
 ## 4. Configuration
 
-`/srv/communication/shared/env`, read by the unit as an `EnvironmentFile`.
-systemd's parser is simpler than dotenv's: one line per value, no `export`, no
-shell interpolation, quotes stripped. `remote-deploy.sh` also sources it with
-`set -a; .` before migrating, which is why `AUTH_PASSWORD_HASH` uses `:` and
-never `$` as a separator.
+`/etc/communication/env`, read as an `EnvironmentFile` by the web, scheduler
+and metrics units. systemd's parser is simpler than dotenv's: one line per
+value, no `export`, no shell interpolation, quotes stripped.
+`remote-deploy.sh` also sources it with `set -a; .` before migrating, which is
+why `AUTH_PASSWORD_HASH` uses `:` and never `$` as a separator.
+
+`root:ubuntu 0640`, in `/etc/communication` (`root:root 0755`): `ubuntu` --
+and so the deploy -- reads it, nobody but root writes it. `provision.sh`
+re-imposes both on every run. Edit it with
+
+```bash
+sudoedit /etc/communication/env      # ubuntu's password; writes the file in place, owner and mode kept
+```
+
+never with `sudo nano`/`sudo vi` on a copy you then move in, and never as a
+link: `provision.sh` refuses a link there.
 
 | Variable | |
 |---|---|
@@ -358,6 +377,67 @@ never `$` as a separator.
 After editing: `sudo systemctl restart communication-web`. No rebuild, no
 deploy -- everything is read at request time. (The timer units read the
 file afresh on every tick, so they need no restart.)
+
+### Moving the settings to /etc (a box set up before)
+
+Until this change, the file was `/srv/communication/shared/env`, `ubuntu`'s,
+which let `ubuntu` point systemd at any root file (section 2, "Root files
+`ubuntu` could read through systemd"). The move is done by `provision.sh`,
+and the order matters:
+
+1. **Merge to `main` first, let the deploy run.** The new `remote-deploy.sh`
+   reads `/etc/communication/env` when it exists and the old `shared/env`
+   otherwise (it says so: `note: /etc/communication/env missing, reading
+   ...`), so it works on the box as it is.
+2. **Then, on the box, pull and re-run `provision.sh`** (section 2, "On the
+   box", the `git ls-remote` check included). Not while a deploy runs. **Do
+   this before the CRM's and the portal's `provision.sh` move their settings
+   to `/etc/client-manager/` and `/etc/saas/`**: those files are group
+   `ubuntu`, and only this version of `communication-backup.service` hides
+   them from `comm-backup`, which runs with that group (section 6, "What
+   those two groups give"). On its first run since the change it:
+   - refuses, before installing any unit, if `shared/env` is a link, a hard link
+     or anything but a plain file owned by `ubuntu`;
+   - copies it byte for byte into `/etc/communication/env` (read with
+     `ubuntu`'s rights, written by root, `root:ubuntu 0640`) and checks the
+     copy;
+   - installs the web, scheduler and metrics units, now reading
+     `/etc/communication/env`, reloads systemd and restarts
+     `communication-web` if it runs (the timers' next tick reads the new
+     file);
+   - renames `shared/env` to `shared/env.migrated-<UTC>`, `ubuntu` 0600:
+     nothing reads it any more, it is the rollback. It stays `ubuntu`'s and
+     in `ubuntu`'s directory on purpose: it holds nothing `ubuntu` cannot read
+     in `/etc/communication/env` anyway, and putting it back needs no root.
+   Re-runs change nothing. A link later planted at `shared/env` is only
+   reported: nothing reads that path.
+3. **Check**, then delete the old copy:
+
+```bash
+cd ~/comm && git pull --ff-only && ./deploy/provision.sh
+sudo stat -c '%U:%G %a %n' /etc/communication /etc/communication/env   # root:root 755, root:ubuntu 640
+grep -h '^EnvironmentFile=' /etc/systemd/system/communication-{web,scheduler,metrics}.service   # all /etc/communication/env
+systemctl is-active communication-web && curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/login   # active, 200
+sudo systemctl start communication-scheduler.service && systemctl is-failed communication-scheduler.service   # "inactive": the bearer still works
+ls -l /srv/communication/shared/env*          # only env.migrated-<UTC>
+# once satisfied:
+rm /srv/communication/shared/env.migrated-*
+```
+
+Rollback (before deleting the `.migrated-` copy): put the file back and
+point the three units at it again, by hand. Not by re-running an older
+`provision.sh`: that would also put back the older
+`communication-backup.service`, which does not hide the CRM's and the
+portal's settings from `comm-backup` (section 6).
+
+```bash
+mv /srv/communication/shared/env.migrated-<UTC> /srv/communication/shared/env
+chmod 600 /srv/communication/shared/env
+sudo sed -i 's|^EnvironmentFile=/etc/communication/env$|EnvironmentFile=/srv/communication/shared/env|' \
+  /etc/systemd/system/communication-{web,scheduler,metrics}.service
+sudo systemctl daemon-reload && sudo systemctl restart communication-web
+sudo rm /etc/communication/env      # the new remote-deploy.sh would keep reading it, not the restored file
+```
 
 ## 5. Operating it
 
@@ -463,14 +543,26 @@ off-box credentials. It is not root -- it needs no privilege beyond reading
 - The two env files are read by systemd itself, as root, before it switches
   to `comm-backup`; they need no group. The credentials are read by the
   script, hence the group. `comm-backup` reads them, cannot change them.
-- `shared/env` (the app's secrets) is made inaccessible to the unit.
+- The app's secrets are made inaccessible to the unit: `/etc/communication/env`
+  (group `ubuntu`, which the unit has) and the old `shared/env`.
 
 What those two groups give, beyond this app:
 
 - `ubuntu` is a whole user's group, not this app's: during a run
   `comm-backup` can read **anything group-readable by `ubuntu`** on the box,
   not only `/srv/communication` (`ProtectHome=true` hides `/home`, and the
-  unit writes nowhere but its own directory).
+  unit writes nowhere but its own directory). That includes every app's
+  settings file under `/etc`, `root:ubuntu 0640` so that `ubuntu` can read
+  its own: `/etc/communication/env`, the CRM's `/etc/client-manager/env`
+  (database password) and `web-env` (session secret, mailbox password,
+  Claude token), the portal's `/etc/saas/env` (`AUTH_SECRET`). The unit
+  makes all of them inaccessible (`InaccessiblePaths=` on
+  `/etc/communication/env`, `/etc/client-manager`, `/etc/saas`); the backup
+  needs nothing there -- the CRM's `backup-env` in `/etc/client-manager` is
+  read by the CRM's own backup unit, not this one. Hence the order in
+  section 4: re-provision this app before the CRM and the portal move their
+  settings to `/etc`. A new app with its settings under `/etc` belongs in
+  that list too.
 - `skalable-backup` opens `/etc/skalable/backup-remote/` -- the off-box
   credentials of **both** apps, since they are shared. Whoever runs as
   either backup user can use them. Give the destination credentials that
@@ -485,15 +577,17 @@ and sudo") is provisioned, `ubuntu` can become root without a password
 through the old unit-install rule, and none of the above holds against it.
 After that, `ubuntu` keeps its password sudo as the admin account (section
 2, "What remains"), so the above holds against a shell as `ubuntu` that does
-not get that password -- **except the off-box credentials**: as long as the
-apps' `EnvironmentFile`s live in directories `ubuntu` controls, `ubuntu` (and
-so any CI key) can have systemd read, as root, any root file in `KEY=value` or
-INI form into a process environment it can see -- `backup-remote.env` and
-`rclone.conf` included (section 2, "Root files `ubuntu` can still read"). The
-archives here stay out of its reach; the credentials do not. Use write-only
-or append-only credentials for the destination, so that a key read this way
-cannot delete or rewrite the copies already there. The design does not lean
-on any of this, and adds nothing to it.
+not get that password. That includes the off-box credentials **once
+`provision.sh` has moved every app's settings to `/etc/<app>/`** (section 4,
+"Moving the settings to /etc", and the same in the CRM's and the portal's
+repositories): until then, an `EnvironmentFile` still under `/srv` lets
+`ubuntu` (and so any CI key) have systemd read, as root, any root file in
+`KEY=value` or INI form into a process environment it can see --
+`backup-remote.env` and `rclone.conf` included (section 2, "Root files
+`ubuntu` could read through systemd"). Use write-only or append-only
+credentials for the destination either way, so that a key read some other
+way cannot delete or rewrite the copies already there. The design does not
+lean on any of this, and adds nothing to it.
 
 The database is in SQLite's default rollback-journal mode, which a reader
 without write access handles fine. Should it ever be switched to WAL, the
@@ -653,7 +747,7 @@ install -m 640 "$W/app.db" "$D/app.db"                  # owned by ubuntu
 #    missing and delete nothing newer. The app only ever writes plain files
 #    and folders, so this find, over BOTH trees, must print NOTHING. A link
 #    in the archive would be put back in uploads/, which the app serves as
-#    public/uploads -- a link to shared/env would publish the secrets. A link
+#    public/uploads -- a link to /etc/communication/env would publish the secrets. A link
 #    already in uploads/ would be followed by rsync (as ubuntu: nothing it
 #    could not write anyway, but not where it belongs). If it prints
 #    anything, the merge is skipped: stop there and look (the database is
