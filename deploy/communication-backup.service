@@ -56,7 +56,9 @@ TimeoutStartSec=1h
 # The only place it writes. /srv (the live data) and /etc (the settings and
 # the off-box credentials) are read-only to it.
 ReadWritePaths=/var/backups/communication
-# The app's secrets are none of the backup's business, whatever their mode.
+# The app's secrets are none of the backup's business, whatever their mode
+# -- and /etc/communication/env is group ubuntu, which this unit has.
+InaccessiblePaths=-/etc/communication/env
 InaccessiblePaths=-/srv/communication/shared/env
 # rclone wants a cache directory and ssh a home; the private /tmp is the
 # writable one (comm-backup's home is /nonexistent).

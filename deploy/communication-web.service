@@ -25,8 +25,10 @@ Environment=PORT=3001
 Environment=HOSTNAME=127.0.0.1
 
 # Secrets (DATABASE_URL, LINKEDIN_*, APP_BASE_URL). Not in git; created by
-# deploy/provision.sh and edited by hand. See DEPLOYMENT.md section 4.
-EnvironmentFile=/srv/communication/shared/env
+# deploy/provision.sh, edited with `sudoedit`. root:ubuntu 0640 under /etc,
+# not /srv: systemd reads it as root, so it must sit where ubuntu cannot
+# swap it for a link. See DEPLOYMENT.md section 4.
+EnvironmentFile=/etc/communication/env
 
 ExecStart=/usr/bin/node server.js
 

@@ -18,7 +18,7 @@ Requires=communication-web.service
 Type=oneshot
 User=ubuntu
 Group=ubuntu
-EnvironmentFile=/srv/communication/shared/env
+EnvironmentFile=/etc/communication/env
 # --fail turns a 401/503 into a failed unit, so a wrong or missing secret
 # shows up in `systemctl status` rather than as a silent no-op every minute.
 ExecStart=/usr/bin/curl --silent --show-error --fail --max-time 240 \

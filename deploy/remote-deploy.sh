@@ -34,7 +34,18 @@ if [ -f "${SHARED}/data/app.db" ]; then
 fi
 
 # Migrate before the swap, so new code never meets an old schema.
-set -a; . "${SHARED}/env"; set +a
+# The settings are in /etc/communication/env (root:ubuntu 0640) once
+# provision.sh has moved them there; until then, the old ${SHARED}/env. Present
+# but unreadable fails here, on purpose: never fall back to a stale copy.
+ENV_FILE=/etc/communication/env
+if [ ! -e "${ENV_FILE}" ] && [ ! -L "${ENV_FILE}" ]; then
+  ENV_FILE="${SHARED}/env"
+  echo "note: /etc/communication/env missing, reading ${ENV_FILE} -- re-run deploy/provision.sh (DEPLOYMENT.md section 2)"
+fi
+set -a
+# shellcheck source=/dev/null
+. "${ENV_FILE}"
+set +a
 ( cd "${REMOTE_ROOT}/migrator" && node node_modules/prisma/build/index.js migrate deploy )
 
 # Deploys install no systemd unit and reload nothing: provision.sh installs

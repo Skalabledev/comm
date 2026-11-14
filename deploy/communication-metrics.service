@@ -17,7 +17,7 @@ Requires=communication-web.service
 Type=oneshot
 User=ubuntu
 Group=ubuntu
-EnvironmentFile=/srv/communication/shared/env
+EnvironmentFile=/etc/communication/env
 # --fail turns a 401/503 into a failed unit, so a wrong or missing secret
 # shows up in `systemctl status` rather than as a silent no-op every hour.
 # The pass makes one LinkedIn call per post for members, so give it room.
