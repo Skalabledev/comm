@@ -90,7 +90,7 @@ encrypting them at rest with a key in the same env file would be theatre.
    which is enough to post to the member's own profile.
 2. Register `<APP_BASE_URL>/api/auth/linkedin/callback` as an authorised
    redirect URL, and put the client id and secret in `.env` (locally) or
-   `/srv/communication/shared/env` (production).
+   `/etc/communication/env` (production, `sudoedit`).
 3. "Connect with LinkedIn" on `/accounts`.
 
 Posting **as a Page** needs `w_organization_social`, which is part of the
@@ -214,7 +214,7 @@ short version:
 | Live URL | https://comm.skalable.fr |
 | Service | `communication-web.service` on **127.0.0.1:3001**; `communication-scheduler.timer` calls it once a minute |
 | Release root | `/srv/communication/releases/<sha>`, symlinked as `current` |
-| Config | `/srv/communication/shared/env` |
+| Config | `/etc/communication/env` (root:ubuntu 0640, `sudoedit`; DEPLOYMENT.md section 4) |
 | Database | `/srv/communication/shared/data/app.db` (SQLite), snapshotted before every migration into `shared/backups` |
 | Uploads | `/srv/communication/shared/uploads`, symlinked as `public/uploads` in each release |
 | Backups | nightly archive of the database + uploads in `/var/backups/communication`, optional encrypted off-box copy (DEPLOYMENT.md section 6) |
