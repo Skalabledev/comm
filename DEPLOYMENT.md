@@ -390,9 +390,13 @@ and the order matters:
    otherwise (it says so: `note: /etc/communication/env missing, reading
    ...`), so it works on the box as it is.
 2. **Then, on the box, pull and re-run `provision.sh`** (section 2, "On the
-   box", the `git ls-remote` check included). Not while a deploy runs. On its
-   first run since the change it:
-   - refuses, and installs nothing, if `shared/env` is a link, a hard link
+   box", the `git ls-remote` check included). Not while a deploy runs. **Do
+   this before the CRM's and the portal's `provision.sh` move their settings
+   to `/etc/client-manager/` and `/etc/saas/`**: those files are group
+   `ubuntu`, and only this version of `communication-backup.service` hides
+   them from `comm-backup`, which runs with that group (section 6, "What
+   those two groups give"). On its first run since the change it:
+   - refuses, before installing any unit, if `shared/env` is a link, a hard link
      or anything but a plain file owned by `ubuntu`;
    - copies it byte for byte into `/etc/communication/env` (read with
      `ubuntu`'s rights, written by root, `root:ubuntu 0640`) and checks the
@@ -420,20 +424,20 @@ ls -l /srv/communication/shared/env*          # only env.migrated-<UTC>
 rm /srv/communication/shared/env.migrated-*
 ```
 
-Rollback (before deleting the `.migrated-` copy): check out the previous
-commit, re-run `provision.sh` from it -- it puts back the units reading
-`shared/env` and restarts the web service -- after restoring the file:
+Rollback (before deleting the `.migrated-` copy): put the file back and
+point the three units at it again, by hand. Not by re-running an older
+`provision.sh`: that would also put back the older
+`communication-backup.service`, which does not hide the CRM's and the
+portal's settings from `comm-backup` (section 6).
 
 ```bash
 mv /srv/communication/shared/env.migrated-<UTC> /srv/communication/shared/env
 chmod 600 /srv/communication/shared/env
-cd ~/comm && git checkout <previous sha> && ./deploy/provision.sh   # it asks you to confirm a sha that is not origin/main
-git checkout main
+sudo sed -i 's|^EnvironmentFile=/etc/communication/env$|EnvironmentFile=/srv/communication/shared/env|' \
+  /etc/systemd/system/communication-{web,scheduler,metrics}.service
+sudo systemctl daemon-reload && sudo systemctl restart communication-web
+sudo rm /etc/communication/env      # the new remote-deploy.sh would keep reading it, not the restored file
 ```
-
-`/etc/communication/env` can stay: the old units do not read it, and the new
-`remote-deploy.sh` prefers it -- so after a rollback either delete it (`sudo
-rm /etc/communication/env`) or keep both files in step.
 
 ## 5. Operating it
 
@@ -547,7 +551,18 @@ What those two groups give, beyond this app:
 - `ubuntu` is a whole user's group, not this app's: during a run
   `comm-backup` can read **anything group-readable by `ubuntu`** on the box,
   not only `/srv/communication` (`ProtectHome=true` hides `/home`, and the
-  unit writes nowhere but its own directory).
+  unit writes nowhere but its own directory). That includes every app's
+  settings file under `/etc`, `root:ubuntu 0640` so that `ubuntu` can read
+  its own: `/etc/communication/env`, the CRM's `/etc/client-manager/env`
+  (database password) and `web-env` (session secret, mailbox password,
+  Claude token), the portal's `/etc/saas/env` (`AUTH_SECRET`). The unit
+  makes all of them inaccessible (`InaccessiblePaths=` on
+  `/etc/communication/env`, `/etc/client-manager`, `/etc/saas`); the backup
+  needs nothing there -- the CRM's `backup-env` in `/etc/client-manager` is
+  read by the CRM's own backup unit, not this one. Hence the order in
+  section 4: re-provision this app before the CRM and the portal move their
+  settings to `/etc`. A new app with its settings under `/etc` belongs in
+  that list too.
 - `skalable-backup` opens `/etc/skalable/backup-remote/` -- the off-box
   credentials of **both** apps, since they are shared. Whoever runs as
   either backup user can use them. Give the destination credentials that

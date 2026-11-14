@@ -57,8 +57,12 @@ TimeoutStartSec=1h
 # the off-box credentials) are read-only to it.
 ReadWritePaths=/var/backups/communication
 # The app's secrets are none of the backup's business, whatever their mode
-# -- and /etc/communication/env is group ubuntu, which this unit has.
+# -- and the settings files under /etc are group ubuntu, which this unit
+# has: this app's, the CRM's (/etc/client-manager/env, web-env) and the
+# portal's (/etc/saas/env). Nothing in those two directories is for this
+# unit (the CRM's backup-env is read by the CRM's backup only).
 InaccessiblePaths=-/etc/communication/env
+InaccessiblePaths=-/etc/client-manager -/etc/saas
 InaccessiblePaths=-/srv/communication/shared/env
 # rclone wants a cache directory and ssh a home; the private /tmp is the
 # writable one (comm-backup's home is /nonexistent).

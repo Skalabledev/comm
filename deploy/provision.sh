@@ -175,7 +175,75 @@ else
   echo "    backup copy will refuse to run until age is installed (DEPLOYMENT.md section 6)"
 fi
 
+echo "==> deploy key"
+if [ -n "${DEPLOY_PUBKEY}" ]; then
+  mkdir -p ~/.ssh && chmod 700 ~/.ssh
+  touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
+  grep -qF "${DEPLOY_PUBKEY}" ~/.ssh/authorized_keys \
+    || echo "${DEPLOY_PUBKEY}" >> ~/.ssh/authorized_keys
+  echo "    installed"
+else
+  echo "    DEPLOY_PUBKEY not set, skipping"
+fi
+
+# install_unit <file in deploy/> -- installs it into /etc/systemd/system as
+# root 0644 if it differs from what is there, and records it in
+# changed_units. From ${STAGE} only (see above).
+changed_units=""
+install_unit() {
+  local name="$1"
+  if sudo cmp -s "${STAGE}/${name}" "/etc/systemd/system/${name}"; then
+    echo "    ${name} unchanged"
+  else
+    sudo install -m 644 -o root -g root "${STAGE}/${name}" "/etc/systemd/system/${name}"
+    echo "    ${name} installed"
+    changed_units="${changed_units} ${name}"
+  fi
+}
+unit_changed() {
+  case " ${changed_units} " in *" $1 "*) return 0 ;; esac
+  return 1
+}
+
+echo "==> sudoers for the deploy"
+# remote-deploy.sh's only privileged step is restarting the web service over
+# SSH; that one command is all the deploy user gets without a password -- ubuntu's general sudo asks for one. Units are installed by this
+# script alone: a rule letting the deploy install a unit staged where ubuntu
+# can write would let any ubuntu key put a User=root unit in place, that is,
+# become root. Must match remote-deploy.sh's invocation byte for byte
+# (`sudo -n systemctl restart communication-web`, systemctl resolved through
+# secure_path to /usr/bin/systemctl).
+SUDOERS=/etc/sudoers.d/communication-deploy
+# Built in ${STAGE} (root 0700): ubuntu cannot swap its content between the
+# check below and the install.
+sudoers_tmp="${STAGE}/sudoers"
+printf '%s\n' "ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}" \
+  | sudo tee "${sudoers_tmp}" >/dev/null
+# Validate BEFORE it lands in sudoers.d: a file with a syntax error there is
+# ignored with a warning on every sudo, or worse, and would sit until noticed.
+sudo visudo -c -q -f "${sudoers_tmp}"
+if sudo test -f "${SUDOERS}" && sudo cmp -s "${sudoers_tmp}" "${SUDOERS}"; then
+  echo "    ${SUDOERS} unchanged"
+else
+  if sudo test -e "${SUDOERS}"; then
+    echo "    ${SUDOERS} differs from the expected rule:"
+    # diff exits 1 for "different", which is expected here; 2 is an error.
+    { sudo diff -u "${SUDOERS}" "${sudoers_tmp}" || [ $? -eq 1 ]; } | sed 's/^/      /'
+    # Outside sudoers.d: sudo reads every file in there whose name has no dot
+    # or ~, and a backup must never be live.
+    backup="/root/communication-deploy.bak.$(date -u +%Y%m%dT%H%M%SZ)"
+    sudo install -m 440 -o root -g root "${SUDOERS}" "${backup}"
+    echo "    previous rule saved to ${backup}"
+  fi
+  sudo install -m 440 -o root -g root "${sudoers_tmp}" "${SUDOERS}"
+  echo "    ${SUDOERS} installed"
+fi
+sudo visudo -c -q
+
 echo "==> environment file"
+# Right before the units that read it: a failure in between would otherwise
+# leave /etc/communication/env in place while the old units still read the
+# old file.
 # The app's settings live in /etc/communication/env, root:ubuntu 0640, in a
 # directory only root can write. systemd reads every EnvironmentFile as root,
 # before it drops to User=ubuntu: under /srv (ubuntu's) the file could be
@@ -254,7 +322,7 @@ elif [ -e "${OLD_ENV}" ] || [ -L "${OLD_ENV}" ]; then
   case "${kind}" in
     "regular file:${APP_USER}:1"|"regular empty file:${APP_USER}:1") ;;
     *) echo "refusing to migrate ${OLD_ENV}: ${kind} (expected a regular file owned by ${APP_USER}, one link)." >&2
-       echo "Nothing installed. Inspect it (ls -la ${SHARED}), restore a plain file, re-run." >&2
+       echo "No unit installed. Inspect it (ls -la ${SHARED}), restore a plain file, re-run." >&2
        exit 1 ;;
   esac
   as_app cat -- "${OLD_ENV}" | sudo tee "${STAGE}/env" >/dev/null
@@ -270,71 +338,6 @@ fi
 # Re-asserted on every run, whoever touched it since.
 sudo chown root:"${APP_USER}" "${ENV_FILE}"
 sudo chmod 640 "${ENV_FILE}"
-
-echo "==> deploy key"
-if [ -n "${DEPLOY_PUBKEY}" ]; then
-  mkdir -p ~/.ssh && chmod 700 ~/.ssh
-  touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys
-  grep -qF "${DEPLOY_PUBKEY}" ~/.ssh/authorized_keys \
-    || echo "${DEPLOY_PUBKEY}" >> ~/.ssh/authorized_keys
-  echo "    installed"
-else
-  echo "    DEPLOY_PUBKEY not set, skipping"
-fi
-
-# install_unit <file in deploy/> -- installs it into /etc/systemd/system as
-# root 0644 if it differs from what is there, and records it in
-# changed_units. From ${STAGE} only (see above).
-changed_units=""
-install_unit() {
-  local name="$1"
-  if sudo cmp -s "${STAGE}/${name}" "/etc/systemd/system/${name}"; then
-    echo "    ${name} unchanged"
-  else
-    sudo install -m 644 -o root -g root "${STAGE}/${name}" "/etc/systemd/system/${name}"
-    echo "    ${name} installed"
-    changed_units="${changed_units} ${name}"
-  fi
-}
-unit_changed() {
-  case " ${changed_units} " in *" $1 "*) return 0 ;; esac
-  return 1
-}
-
-echo "==> sudoers for the deploy"
-# remote-deploy.sh's only privileged step is restarting the web service over
-# SSH; that one command is all the deploy user gets without a password -- ubuntu's general sudo asks for one. Units are installed by this
-# script alone: a rule letting the deploy install a unit staged where ubuntu
-# can write would let any ubuntu key put a User=root unit in place, that is,
-# become root. Must match remote-deploy.sh's invocation byte for byte
-# (`sudo -n systemctl restart communication-web`, systemctl resolved through
-# secure_path to /usr/bin/systemctl).
-SUDOERS=/etc/sudoers.d/communication-deploy
-# Built in ${STAGE} (root 0700): ubuntu cannot swap its content between the
-# check below and the install.
-sudoers_tmp="${STAGE}/sudoers"
-printf '%s\n' "ubuntu ALL=(root) NOPASSWD: /usr/bin/systemctl restart ${SERVICE}" \
-  | sudo tee "${sudoers_tmp}" >/dev/null
-# Validate BEFORE it lands in sudoers.d: a file with a syntax error there is
-# ignored with a warning on every sudo, or worse, and would sit until noticed.
-sudo visudo -c -q -f "${sudoers_tmp}"
-if sudo test -f "${SUDOERS}" && sudo cmp -s "${sudoers_tmp}" "${SUDOERS}"; then
-  echo "    ${SUDOERS} unchanged"
-else
-  if sudo test -e "${SUDOERS}"; then
-    echo "    ${SUDOERS} differs from the expected rule:"
-    # diff exits 1 for "different", which is expected here; 2 is an error.
-    { sudo diff -u "${SUDOERS}" "${sudoers_tmp}" || [ $? -eq 1 ]; } | sed 's/^/      /'
-    # Outside sudoers.d: sudo reads every file in there whose name has no dot
-    # or ~, and a backup must never be live.
-    backup="/root/communication-deploy.bak.$(date -u +%Y%m%dT%H%M%SZ)"
-    sudo install -m 440 -o root -g root "${SUDOERS}" "${backup}"
-    echo "    previous rule saved to ${backup}"
-  fi
-  sudo install -m 440 -o root -g root "${sudoers_tmp}" "${SUDOERS}"
-  echo "    ${SUDOERS} installed"
-fi
-sudo visudo -c -q
 
 echo "==> systemd units"
 for name in communication-web.service \
@@ -378,7 +381,7 @@ if [ -L "${OLD_ENV}" ]; then
 elif [ -f "${OLD_ENV}" ]; then
   if ! as_app cat -- "${OLD_ENV}" | sudo cmp -s - "${ENV_FILE}"; then
     echo "    NOTE: ${OLD_ENV} differs from ${ENV_FILE}, which is the one in use."
-    echo "    Compare before deleting the old one: sudo diff ${OLD_ENV}.migrated-* ${ENV_FILE}"
+    echo "    Compare before deleting the old one: diff ${OLD_ENV}.migrated-* ${ENV_FILE}"
   fi
   retired="${OLD_ENV}.migrated-$(date -u +%Y%m%dT%H%M%SZ)"
   as_app mv -- "${OLD_ENV}" "${retired}"
