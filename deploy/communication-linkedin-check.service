@@ -30,6 +30,7 @@ Group=comm-check
 # ubuntu: read shared/data (0750) and app.db.
 SupplementaryGroups=ubuntu
 UMask=0077
+LimitCORE=0
 ExecStart=/usr/local/sbin/communication-linkedin-check
 TimeoutStartSec=5min
 

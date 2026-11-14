@@ -42,13 +42,29 @@ ACCOUNTS_URL=https://comm.skalable.fr/accounts
 EXIT_SOON=3
 EXIT_EXPIRED=4
 
+# The SMTP password, present only in --alert mode (the alert unit reads
+# alerts.env), is for skalable-alert alone: out of the environment until
+# then, so systemctl and the rest never inherit it.
+smtp_password="${SMTP_PASSWORD-}"
+unset SMTP_PASSWORD
+
 fail() { printf 'linkedin check failed: %s\n' "$*" >&2; exit 1; }
 when() { date -d "@$1" '+%Y-%m-%d %H:%M %Z'; }
 
 # --- the mail ------------------------------------------------------------------
 if [ "${1:-}" = --alert ]; then
   [ $# -eq 1 ] || fail "usage: communication-linkedin-check [--alert]"
-  status="$(systemctl show -p ExecMainStatus --value -- "${CHECK_UNIT}" 2>/dev/null || true)"
+  # 3 and 4 count only from a normal exit (ExecMainCode 1, CLD_EXITED): a
+  # check killed by a signal, a timeout or a start that never happened says
+  # nothing about the accounts.
+  state="$(systemctl show -p ExecMainCode -p ExecMainStatus -- "${CHECK_UNIT}" 2>/dev/null || true)"
+  code="$(printf '%s\n' "${state}" | sed -n 's/^ExecMainCode=//p')"
+  status="$(printf '%s\n' "${state}" | sed -n 's/^ExecMainStatus=//p')"
+  [[ "${code}" =~ ^[0-9]+$ ]] || code=""
+  [[ "${status}" =~ ^[0-9]+$ ]] || status=""
+  if [ "${code}" != 1 ]; then
+    case "${status}" in "${EXIT_EXPIRED}"|"${EXIT_SOON}") status="${status}/signal-or-timeout" ;; esac
+  fi
   case "${status}" in
     "${EXIT_EXPIRED}")
       subject="LinkedIn : reconnexion nécessaire"
@@ -60,18 +76,24 @@ if [ "${1:-}" = --alert ]; then
       ;;
     *)
       subject="LinkedIn : la vérification a échoué"
-      body="La vérification quotidienne des comptes LinkedIn n'a pas pu se faire (code ${status:-inconnu}). Elle sera retentée demain."
+      body="La vérification quotidienne des comptes LinkedIn n'a pas pu se faire (code ${code:-?}/${status:-?}). Elle sera retentée demain."
       ;;
   esac
   {
     printf '%s\n\n' "${body}"
     if [ "${status}" = "${EXIT_EXPIRED}" ] || [ "${status}" = "${EXIT_SOON}" ]; then
-      printf 'Se reconnecter : %s (bouton « Connect with LinkedIn », avec le même compte LinkedIn).\n\n' "${ACCOUNTS_URL}"
+      printf 'Que faire, sur %s :\n' "${ACCOUNTS_URL}"
+      printf '  1. se reconnecter avec « Connect with LinkedIn », en tant que le même membre LinkedIn ;\n'
+      printf "  2. puis ré-ajouter chaque Page LinkedIn (« Add LinkedIn Page ») : une Page garde sa propre copie\n"
+      printf "     du jeton, et seul ce ré-ajout recopie le nouveau -- la reconnexion seule ne suffit pas ;\n"
+      printf "  3. un compte qui ne sert plus : le supprimer (« Remove ») fait taire l'alerte, mais efface aussi\n"
+      printf '     ses publications et statistiques.\n'
+      printf 'Précautions (Page absente de la liste, etc.) : DEPLOYMENT.md de Communication, section 7.\n\n'
     fi
     printf 'Détail (nombres et dates) sur le serveur :\n'
     printf '  journalctl -u %s -n 20 --no-pager\n' "${CHECK_UNIT}"
     printf '\nCe message revient chaque jour tant que la situation dure.\n'
-  } | /usr/local/sbin/skalable-alert "${subject}"
+  } | SMTP_PASSWORD="${smtp_password}" /usr/local/sbin/skalable-alert "${subject}"
   exit
 fi
 
@@ -105,9 +127,22 @@ FROM li;"
 # The database is ubuntu's to write, so treat it as hostile: -safe (no
 # ATTACH, no extension, no file I/O from SQL), the schema's own functions
 # not trusted, read-only. .timeout: wait for a write in progress.
-row="$(sqlite3 -safe -bail -readonly -batch -noheader -list -separator '|' "${DB}" \
-         ".timeout 60000" "PRAGMA trusted_schema = OFF;" "${sql}")" \
-  || fail "query on ${DB} failed (see above)"
+query() {
+  sqlite3 -safe -bail -readonly -batch -noheader -list -separator '|' "$1" \
+    ".timeout 60000" "PRAGMA trusted_schema = OFF;" "${sql}"
+}
+# Opened normally, with locking: consistent, and it sees what is still in
+# the -wal of a WAL database. One case fails: a WAL database with no -wal
+# file (no connection open on it), which a reader that cannot write the
+# directory cannot open. Then, and only then, immutable=1: with no -wal,
+# the main file holds every committed write. immutable=1 is NOT used
+# otherwise: it ignores the -wal and would read stale dates. (Today the
+# database is in rollback-journal mode, where the normal open always works.)
+if ! row="$(query "${DB}")"; then
+  [ ! -e "${DB}-wal" ] || fail "query on ${DB} failed (see above)"
+  echo "normal read-only open failed and there is no -wal: retrying with immutable=1"
+  row="$(query "file:${DB}?immutable=1")" || fail "query on ${DB} failed (see above)"
+fi
 IFS='|' read -r unreadable expired first_expired soon first_soon <<< "${row}"
 for v in "${unreadable}" "${expired}" "${soon}"; do
   [[ "${v}" =~ ^[0-9]+$ ]] || fail "unexpected answer from the database"

@@ -831,7 +831,8 @@ network. And the user that holds the password never opens it. The check
 passes its verdict through its **exit status** alone (`0` fine, `3` expires
 within 7 days, `4` expired, `1` the check failed); a non-zero status fails
 the unit, whose `OnFailure=` starts the alert unit, which reads that status
-with `systemctl show` and mails a fixed text for it. The counts and dates
+with `systemctl show` and mails a fixed text for it (3 and 4 only from a
+normal exit: a check killed or timed out is reported as failed). The counts and dates
 (never an account id, a name or a token) are in the check's journal only:
 
 ```
@@ -854,6 +855,50 @@ journalctl -u communication-linkedin-alert -n 20 --no-pager  # "alert sent: ..."
 systemctl list-timers communication-linkedin-check.timer
 ```
 
-Then reconnect on https://comm.skalable.fr/accounts ("Connect with
-LinkedIn", signed in as the same LinkedIn member): the token is renewed in
-place and the next day's check is silent.
+### When the mail comes
+
+On https://comm.skalable.fr/accounts:
+
+1. **Reconnect the member**: "Connect with LinkedIn", signed in as the same
+   LinkedIn member. The callback renews that member's token in place.
+2. **Then re-add every LinkedIn Page** ("Add LinkedIn Page"). A Page is an
+   account of its own holding a **copy** of the member's token, made when it
+   was added (`addLinkedInPage`, `lib/actions.ts`); reconnecting the member
+   does not touch it, so a Page keeps its old token -- and keeps the alert
+   going -- until it is added again, which copies the new one in place
+   (same Page, nothing lost). Caveat: the Page picker leaves out Pages
+   already added. The form by organization id, shown when the picker is not
+   available (Community Management not approved, or listing failed), takes
+   any Page; when only the picker shows, a Page can be re-added only by
+   removing it first.
+3. **An account no longer used**: "Remove" it, and the alert stops. Removing
+   deletes its post targets with it (scheduled and published posts to that
+   account, and their metrics): do not use it to refresh a Page you still
+   publish to.
+
+**Until then, the mail comes every day** -- including for an account that
+has already expired in production today -- and
+`communication-linkedin-check.service` stays **failed**, so
+`systemctl --failed` lists it and `systemctl is-system-running` says
+`degraded`. Both clear at the first silent run after the reconnection, the
+re-adding or the removal (start one by hand to clear them at once:
+`sudo systemctl start communication-linkedin-check.service`).
+
+Not done here, an app change for later: make the LinkedIn callback refresh
+the Pages that borrow the reconnected member's token, or let the picker
+offer an already-added Page for refresh.
+
+### WAL
+
+The database is in rollback-journal mode today, where the check's ordinary
+read-only open always works. Should it be switched to WAL, a reader that
+cannot write the directory (`comm-check` cannot, by design) can open it only
+while its `-wal` and `-shm` files exist, that is while the app has it open.
+With no `-wal` file, the check retries with `immutable=1`, exact then (the
+main file holds every committed write). It never uses `immutable=1`
+otherwise: that ignores the `-wal` and would read stale dates -- measured on
+SQLite 3.46: a row still in the `-wal` was missed.
+
+Tested in a throwaway Ubuntu 26.04 container (systemd 259, uutils
+coreutils, SQLite 3.46), the VPS's release, against a local SMTPS server:
+not yet on the VPS.
